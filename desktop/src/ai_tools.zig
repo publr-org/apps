@@ -127,6 +127,25 @@ pub const Tools = struct {
         return out[0..];
     }
 
+    /// The connected tools among `among`, in its order, written to `out`.
+    pub fn connected(self: *const Tools, among: []const Tool, out: []Tool) []const Tool {
+        std.debug.assert(out.len >= among.len);
+        var n: usize = 0;
+        for (among) |t| {
+            if (self.status[@backingInt(t)] != .connected) continue;
+            out[n] = t;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// The full path of the tool's command, in `buf`; null for a tool found only as an app.
+    pub fn commandPath(self: *const Tools, tool: Tool, buf: []u8) ?[]const u8 {
+        const dir = self.dirs[@backingInt(tool)];
+        if (dir.len == 0 or tool.command().len == 0) return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, tool.command() }) catch null;
+    }
+
     /// Adds Publr to `tool`; the row says how it went. The other tool's settings go to the
     /// clipboard.
     pub fn connect(self: *Tools, tool: Tool) void {

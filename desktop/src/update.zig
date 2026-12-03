@@ -77,9 +77,11 @@ pub const Updater = struct {
     }
 
     /// Whether this Desktop takes updates: a release build run as an app.
+    /// Only a release updates: a build of the source (`0.1.5-dev+<commit>`, `0.0.0`) would
+    /// otherwise take the release it was built after for newer and replace itself with it.
     pub fn enabled(self: *const Updater) bool {
         if (comptime builtin.os.tag != .macos) return false;
-        return self.bundle.len > 0 and !std.mem.eql(u8, version, "0.0.0");
+        return self.bundle.len > 0 and released(version);
     }
 
     /// Asks for the newest release, and takes it when it is newer.
@@ -423,4 +425,18 @@ test "a program's minimum macOS is read from its build version" {
     try std.testing.expect(needs.order(parseMacOS("26.2").?) == .gt);
     try std.testing.expect(parseMacOS("15.0").?.order(parseMacOS("26.2").?) == .lt);
     try std.testing.expect(minimumOf("not a program") == null);
+}
+
+/// Whether `v` is a release's version: no pre-release or build part, and not 0.0.0.
+fn released(v: []const u8) bool {
+    const parsed = std.SemanticVersion.parse(v) catch return false;
+    if (parsed.pre != null or parsed.build != null) return false;
+    return !(parsed.major == 0 and parsed.minor == 0 and parsed.patch == 0);
+}
+
+test "only a release's version updates" {
+    try std.testing.expect(released("0.1.5"));
+    try std.testing.expect(!released("0.1.5-dev+f325eca"));
+    try std.testing.expect(!released("0.0.0"));
+    try std.testing.expect(!released("nonsense"));
 }

@@ -21,6 +21,7 @@ const sheet = @import("sheet.zig");
 const settings = @import("settings.zig");
 const command_line = @import("command_line.zig");
 const welcome = @import("welcome.zig");
+const handoff = @import("handoff.zig");
 const ai_tools = @import("ai_tools.zig");
 const i18n = @import("i18n.zig");
 const apps_edit = @import("apps_edit.zig");
@@ -347,6 +348,7 @@ pub fn main(init: std.process.Init) !void {
     rename_field = .init(gpa);
     address_field = .init(gpa);
     admin_field = .init(gpa);
+    prompt_field = .init(gpa);
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
     cloud.refresh();
@@ -2394,6 +2396,16 @@ var tool_rows: [ai_tools.all.len]ai_tools.Row = undefined;
 var welcome_hover: welcome.Target = .none;
 var welcome_step: welcome.Step = .start;
 var welcome_choice: ?welcome.Choice = null;
+/// The welcome's last step: what to build, the tool it goes to, and how Build stands.
+var prompt_field: ui.TextField = undefined;
+var builder: ?ai_tools.Tool = null;
+var builder_list: [handoff.tools.len]ai_tools.Tool = undefined;
+var building: ?[]const u8 = null;
+var build_problem: ?[]const u8 = null;
+
+fn builders() []const ai_tools.Tool {
+    return tools.connected(&handoff.tools, &builder_list);
+}
 /// Where accounts are explained, for the welcome and the email sheet.
 const accounts_docs = "https://publr.app/docs/account";
 const ai_docs = "https://publr.app/docs/build-with-ai";
@@ -2410,12 +2422,17 @@ fn welcomeState() welcome.State {
         .tools = tools.rows(&tool_rows),
         .signing_in = cloud.status == .signing_in,
         .cloud_problem = if (cloud.status == .signed_out) cloud.problem else null,
+        .prompt = &prompt_field,
+        .builders = builders(),
+        .builder = builder,
+        .building = building,
+        .build_problem = build_problem,
         .hover = welcome_hover,
     };
 }
 
 fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
-    const typing = welcome_step == .email;
+    const typing = (welcome_step == .email or welcome_step == .build) and building == null;
     switch (event) {
         .mouse_move => |m| {
             const h = welcome.hit(welcomeState(), u, m.x, m.y);
@@ -2423,7 +2440,7 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 welcome_hover = h;
                 win.setCursor(switch (h) {
                     .none => .arrow,
-                    .field => .text,
+                    .field, .prompt => .text,
                     else => .pointer,
                 });
                 redrawAll();
@@ -2436,12 +2453,16 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
             .by_hand => chooseWelcome(.by_hand),
             .one_account => chooseWelcome(.one_account),
             .confirm => nextWelcome(),
-            .link => platform.openInBrowser(if (welcome_step == .tools) ai_docs else accounts_docs),
+            .link => if (welcome_step == .build) {
+                if (building == null) closeSheet();
+            } else platform.openInBrowser(if (welcome_step == .tools) ai_docs else accounts_docs),
             .tool_claude, .tool_codex, .tool_cursor, .tool_vscode, .tool_other => |h| {
-                tools.connect(welcome.toolOf(h).?);
+                if (welcome_step == .build) {
+                    builder = welcome.toolOf(h);
+                } else tools.connect(welcome.toolOf(h).?);
                 redrawAll();
             },
-            .field, .none => {},
+            .field, .prompt, .none => {},
         },
         .text_command => |c| switch (c) {
             .enter => if (welcome_step == .start) primaryAction() else nextWelcome(),
@@ -2450,10 +2471,11 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 .without_cloud => showWelcomeStep(.start),
                 .email => showWelcomeStep(.without_cloud),
                 .tools => closeSheet(),
+                .build => if (building == null) closeSheet(),
             },
-            else => if (typing and admin_field.handle(event)) redrawAll(),
+            else => if (typing and welcomeField().handle(event)) welcomeTyped(),
         },
-        .text => if (typing and admin_field.handle(event)) redrawAll(),
+        .text => if (typing and welcomeField().handle(event)) welcomeTyped(),
         else => {},
     }
 }
@@ -2463,7 +2485,21 @@ fn showWelcomeStep(step: welcome.Step) void {
     if (step == .tools) tools.check();
     welcome_step = step;
     welcome_hover = .none;
-    window.setTextInput(step == .email);
+    if (step == .build) {
+        const list = builders();
+        if (builder == null or std.mem.indexOfScalar(ai_tools.Tool, list, builder.?) == null)
+            builder = if (list.len > 0) list[0] else null;
+    }
+    window.setTextInput(step == .email or step == .build);
+    redrawAll();
+}
+
+fn welcomeField() *ui.TextField {
+    return if (welcome_step == .build) &prompt_field else &admin_field;
+}
+
+fn welcomeTyped() void {
+    build_problem = null;
     redrawAll();
 }
 
@@ -2480,9 +2516,98 @@ fn nextWelcome() void {
         .start => primaryAction(),
         .without_cloud => if (welcome_choice == .one_account) showWelcomeStep(.email) else showWelcomeStep(.tools),
         .email => if (sites.setDefaultAdmin(admin_field.value())) showWelcomeStep(.tools),
-        .tools => closeSheet(),
+        // Build only when a tool that takes a prompt is connected; otherwise the dashboard.
+        .tools => if (builders().len > 0) showWelcomeStep(.build) else closeSheet(),
+        .build => startBuild(),
     }
 }
+
+/// Build: a project named from the prompt, made off the main thread; then the prompt goes to
+/// the chosen tool in its folder and the project opens here.
+fn startBuild() void {
+    if (!welcome.ready(welcomeState())) return;
+    var buf: [64]u8 = undefined;
+    const name = buildName(std.mem.trim(u8, prompt_field.value(), " "), &buf) orelse {
+        build_problem = translated("Couldn\u{2019}t find a free name for the project.");
+        return redrawAll();
+    };
+    loadSavedAdmin();
+    const job = gpa.create(BuildJob) catch return;
+    job.* = .{
+        .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
+        .admin = gpa.dupe(u8, defaultAccount()) catch return gpa.destroy(job),
+        .prompt = gpa.dupe(u8, std.mem.trim(u8, prompt_field.value(), " ")) catch return gpa.destroy(job),
+        .tool = builder.?,
+    };
+    building = translated("Making the project\u{2026}");
+    build_problem = null;
+    window.setTextInput(false);
+    welcome_hover = .none;
+    redrawAll();
+    platform.spawn(BuildJob.run, .{job}) catch {
+        building = null;
+        build_problem = translated("The project could not be made.");
+        redrawAll();
+    };
+}
+
+/// A free site name from the prompt: its words, then -2 to -9 when taken; "my-site" when the
+/// prompt has no words to use.
+fn buildName(prompt: []const u8, buf: []u8) ?[]const u8 {
+    var words: [32]u8 = undefined;
+    const base = handoff.nameFrom(prompt, &words);
+    const stem = if (base.len == 0) "my-site" else base;
+    if (nameProblem(stem) == null) return std.fmt.bufPrint(buf, "{s}", .{stem}) catch null;
+    var n: u8 = 2;
+    while (n <= 9) : (n += 1) {
+        const name = std.fmt.bufPrint(buf, "{s}-{d}", .{ stem, n }) catch return null;
+        if (nameProblem(name) == null) return name;
+    }
+    return null;
+}
+
+const BuildJob = struct {
+    name: []const u8,
+    admin: []const u8,
+    prompt: []const u8,
+    tool: ai_tools.Tool,
+    ok: bool = false,
+
+    fn run(self: *BuildJob) void {
+        self.ok = sites.make(self.name, self.admin);
+        platform.runOnMain(self, done);
+    }
+
+    fn done(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *BuildJob = @ptrCast(@alignCast(ctx));
+        defer {
+            gpa.free(self.name);
+            gpa.free(self.admin);
+            gpa.free(self.prompt);
+            gpa.destroy(self);
+        }
+        building = null;
+        if (!self.ok) {
+            build_problem = translated("The project could not be made. Try again, or take the dashboard.");
+            window.setTextInput(true);
+            return redrawAll();
+        }
+        refreshSites();
+        var cb: [1100]u8 = undefined;
+        const command = tools.commandPath(self.tool, &cb) orelse "";
+        const folder = sites.folderOf(self.name);
+        if (folder.len == 0 or !handoff.start(gpa, io, env_map, self.tool, command, folder, self.prompt)) {
+            // The prompt is not lost: it waits on the clipboard for the person to paste.
+            std.debug.print("desktop: could not start {s} in {s}\n", .{ self.tool.name(), folder });
+            platform.setClipboardText(self.prompt);
+        }
+        prompt_field.set("");
+        closeSheet();
+        view = .local;
+        openLocal(self.name);
+        if (sites.find(self.name)) |s| thumbs.take(s.name, s.address);
+    }
+};
 
 /// Settings' admin for new sites, in a sheet of its own.
 fn openAdminSheet() void {
@@ -4149,6 +4274,7 @@ test {
     _ = settings;
     _ = i18n;
     _ = apps_edit;
+    _ = handoff;
 }
 
 // Settings: where sites live, the command in Terminal, and the build every project runs.

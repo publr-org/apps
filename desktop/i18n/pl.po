@@ -851,3 +851,33 @@ msgstr "Nie udało się zmienić nazwy projektu."
 
 msgid "Couldn’t rename the project. Use 1 to 60 characters, then try again."
 msgstr "Nie udało się zmienić nazwy projektu. Użyj od 1 do 60 znaków i spróbuj ponownie."
+
+msgid "What do you want to build?"
+msgstr "Co chcesz zbudować?"
+
+msgid "Describe it in a sentence. We’ll make the project and start your AI tool on it."
+msgstr "Opisz to jednym zdaniem. Utworzymy projekt i uruchomimy w nim Twoje narzędzie AI."
+
+msgid "An online shop for my handmade candles…"
+msgstr "Sklep internetowy z moimi ręcznie robionymi świecami…"
+
+msgid "Build with"
+msgstr "Buduj w"
+
+msgid "Build"
+msgstr "Buduj"
+
+msgid "Prefer to set up yourself?"
+msgstr "Wolisz skonfigurować wszystko sam?"
+
+msgid "Take me to dashboard"
+msgstr "Przejdź do pulpitu"
+
+msgid "Couldn’t find a free name for the project."
+msgstr "Nie udało się znaleźć wolnej nazwy dla projektu."
+
+msgid "The project could not be made."
+msgstr "Nie udało się utworzyć projektu."
+
+msgid "The project could not be made. Try again, or take the dashboard."
+msgstr "Nie udało się utworzyć projektu. Spróbuj ponownie albo przejdź do pulpitu."

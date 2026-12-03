@@ -2,8 +2,10 @@
 //! First, Publr Cloud, recommended: what it gives, that it is free, and the way in, with using
 //! Publr without Cloud under it. Without Cloud, two ways side by side: each project's admin
 //! account made by hand, or one account for all projects; that one asks for its email on a
-//! step of its own. Last, the AI tools on this Mac, each connected with one click. Layout and
-//! hit testing together.
+//! step of its own. Then the AI tools on this Mac, each connected with one click. Last, when a
+//! tool that takes a prompt is connected, what the person wants to build: Build makes a
+//! project and hands the prompt to that tool; "Take me to dashboard" skips it. Layout and hit
+//! testing together.
 
 const std = @import("std");
 const platform = @import("platform");
@@ -20,6 +22,8 @@ pub const Step = enum {
     without_cloud,
     email,
     tools,
+    /// What the person wants to build, handed to an AI tool in a new project.
+    build,
 };
 
 pub const Choice = enum {
@@ -42,6 +46,15 @@ pub const State = struct {
     cloud_problem: ?[]const u8,
     /// The AI tools, one row each.
     tools: []const ai_tools.Row = &.{},
+    /// What the person wants to build.
+    prompt: *ui.TextField,
+    /// The connected tools a prompt can be handed to, and the one chosen.
+    builders: []const ai_tools.Tool = &.{},
+    builder: ?ai_tools.Tool = null,
+    /// The project is being made, or null.
+    building: ?[]const u8 = null,
+    /// Why the last Build did not work, or null.
+    build_problem: ?[]const u8 = null,
     hover: Target,
 };
 
@@ -60,6 +73,7 @@ pub const Target = enum {
     tool_cursor,
     tool_vscode,
     tool_other,
+    prompt,
 };
 
 fn toolTarget(tool: ai_tools.Tool) Target {
@@ -148,6 +162,10 @@ const tile_height: f32 = 196;
 const tile_gap: f32 = 12;
 const field_height: f32 = 40;
 const tool_row_height: f32 = 68;
+const prompt_height: f32 = 48;
+const chooser_height: f32 = 30;
+/// "Prefer to set up yourself?", between Build and its link.
+const question_step: f32 = 22;
 /// Publr's mark, and the room under it.
 const mark_size: f32 = 40;
 const mark_step: f32 = mark_size + 20;
@@ -172,6 +190,7 @@ fn bodyHeight(s: State) f32 {
         .without_cloud => tile_height + 24 + button_height,
         .email => 22 + field_height + 32 + button_height,
         .tools => toolsHeight(s) + 24 + button_height,
+        .build => prompt_height + 12 + chooser_height + 20 + button_height,
     };
 }
 
@@ -209,6 +228,57 @@ fn continueRect(s: State) ui.Rect {
         .w = width,
         .h = button_height,
     };
+}
+
+/// What the person wants to build: a tall field at the top of the step.
+fn promptRect(s: State) ui.Rect {
+    return .{
+        .x = left(s),
+        .y = bodyTop(s),
+        .w = width,
+        .h = prompt_height,
+    };
+}
+
+/// "Build with" and a pill per tool, under the field; a problem takes its place.
+fn chooserRect(s: State) ui.Rect {
+    const p = promptRect(s);
+    return .{
+        .x = p.x,
+        .y = p.y + p.h + 12,
+        .w = width,
+        .h = chooser_height,
+    };
+}
+
+const chooser_label_gap: f32 = 12;
+const pill_gap: f32 = 8;
+const pill_text: ui.TextStyle = .{
+    .size = 13,
+    .weight = 500,
+};
+
+fn chooserLabel() []const u8 {
+    return translated("Build with");
+}
+
+/// The i-th tool's pill, after "Build with" and the pills before it.
+fn chooserPill(s: State, u: *ui.Ui, i: usize) ?ui.Rect {
+    if (i >= s.builders.len) return null;
+    const row = chooserRect(s);
+    var x = row.x + u.measure(chooserLabel(), pill_text) + chooser_label_gap;
+    for (s.builders[0..i]) |tool| x += u.measure(tool.name(), pill_text) + 24 + pill_gap;
+    return .{
+        .x = x,
+        .y = row.y,
+        .w = u.measure(s.builders[i].name(), pill_text) + 24,
+        .h = chooser_height,
+    };
+}
+
+/// Build, the whole width, under the chooser.
+fn buildRect(s: State) ui.Rect {
+    return continueRect(s);
 }
 
 fn top(s: State) f32 {
@@ -292,6 +362,7 @@ fn confirmRect(s: State) ui.Rect {
 }
 
 fn linkLabel(s: State) []const u8 {
+    if (s.step == .build) return translated("Take me to dashboard");
     return if (s.step == .tools) translated("How building with AI works") else translated("How accounts work");
 }
 
@@ -299,12 +370,13 @@ fn linkRect(s: State, u: *ui.Ui) ui.Rect {
     const above = switch (s.step) {
         .start => localRect(s),
         .tools => continueRect(s),
+        .build => buildRect(s),
         else => backRect(s),
     };
     const w = u.measure(linkLabel(s), button_text);
     return .{
         .x = left(s) + (width - w) / 2,
-        .y = above.y + above.h + 18,
+        .y = above.y + above.h + 18 + (if (s.step == .build) question_step + 10 else 0),
         .w = w,
         .h = 18,
     };
@@ -317,6 +389,8 @@ pub fn ready(s: State) bool {
         .without_cloud => s.choice != null,
         .email => s.email.value().len > 0 and s.problem == null,
         .tools => true,
+        .build => s.building == null and s.builder != null and
+            std.mem.trim(u8, s.prompt.value(), " ").len > 0,
     };
 }
 
@@ -336,6 +410,12 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
         .tools => {
             for (s.tools, 0..) |tool, i| if (toolButton(s, u, i)) |b| if (b.contains(x, y)) return toolTarget(tool.tool);
             return if (continueRect(s).contains(x, y)) .confirm else .none;
+        },
+        .build => {
+            if (s.building != null) return .none;
+            if (promptRect(s).contains(x, y)) return .prompt;
+            for (s.builders, 0..) |tool, i| if (chooserPill(s, u, i)) |p| if (p.contains(x, y)) return toolTarget(tool);
+            return if (buildRect(s).contains(x, y)) .confirm else .none;
         },
     }
     if (backRect(s).contains(x, y)) return .back;
@@ -365,6 +445,7 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !voi
         .without_cloud => .{ translated("Without Publr Cloud"), translated("How should your projects' admin accounts be made?") },
         .email => .{ translated("One account for all projects"), translated("Every project you make gets an account with this email and opens with you signed in.") },
         .tools => .{ translated("Connect your AI tool"), translated("Publr works inside the AI tool you use. Connect it once, for every project.") },
+        .build => .{ translated("What do you want to build?"), translated("Describe it in a sentence. We\u{2019}ll make the project and start your AI tool on it.") },
     };
     const y = top(s) + mark_step;
     try u.text(.{
@@ -408,6 +489,22 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !voi
         .tools => {
             try drawTools(u, s, t);
             try primary(u, t, continueRect(s), translated("Continue"), s.hover == .confirm, true);
+        },
+        .build => {
+            try drawBuild(u, s, t, window);
+            const label = s.building orelse translated("Build");
+            try primary(u, t, buildRect(s), label, s.hover == .confirm, ready(s));
+            const b = buildRect(s);
+            try u.text(.{
+                .x = left(s),
+                .y = b.y + b.h + 24,
+                .w = width,
+                .h = 18,
+            }, translated("Prefer to set up yourself?"), .{
+                .size = 13,
+                .color = t.text3,
+                .@"align" = .center,
+            });
         },
     }
 
@@ -572,6 +669,55 @@ fn drawTools(u: *ui.Ui, s: State, t: *const Theme) !void {
                 .h = 18,
             }, icons.check, t.running);
         }
+    }
+}
+
+/// The prompt field, then "Build with" and the tools to choose from, or why Build failed.
+fn drawBuild(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !void {
+    try s.prompt.draw(u, promptRect(s), .{
+        .text = t.text,
+        .placeholder = t.text3,
+        .background = t.bg,
+        .border = t.input,
+        .focus = t.primary,
+        .selection = t.select,
+        .caret = t.text,
+        .size = 15,
+        .radius = 10,
+    }, s.building == null, translated("An online shop for my handmade candles\u{2026}"), window);
+
+    const row = chooserRect(s);
+    if (s.build_problem) |problem| {
+        return u.text(row, problem, .{
+            .size = 13,
+            .weight = 500,
+            .color = t.danger,
+        });
+    }
+    try u.text(.{
+        .x = row.x,
+        .y = row.y + 7,
+        .w = row.w,
+        .h = 16,
+    }, chooserLabel(), .{
+        .size = pill_text.size,
+        .weight = pill_text.weight,
+        .color = t.text2,
+    });
+    for (s.builders, 0..) |tool, i| {
+        const p = chooserPill(s, u, i) orelse continue;
+        const chosen = s.builder == tool;
+        try u.box(p, .{
+            .fill = if (chosen) t.text else if (s.hover == toolTarget(tool)) t.hover else t.bg,
+            .border = if (chosen) t.text else t.input,
+            .radius = chooser_height / 2,
+        });
+        try u.text(p, tool.name(), .{
+            .size = pill_text.size,
+            .weight = pill_text.weight,
+            .color = if (chosen) t.bg else t.text,
+            .@"align" = .center,
+        });
     }
 }
 
