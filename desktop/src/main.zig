@@ -15,6 +15,7 @@ const themes = @import("theme.zig");
 const core = @import("publr_cli");
 const sites_module = @import("sites.zig");
 const remote = @import("remote.zig");
+const servers_module = @import("servers.zig");
 const Sites = sites_module.Sites;
 const Thumbs = @import("thumbs.zig").Thumbs;
 const sheet = @import("sheet.zig");
@@ -45,6 +46,8 @@ const Tag = struct {
     const refresh_sites = 5;
     const settings = 6;
     const updates = 7;
+    /// File › Add Self-Hosted Site…
+    const add_server = 8;
     /// Command-1 to Command-9.
     const tab = 10;
 };
@@ -77,11 +80,16 @@ const Action = struct {
     const settings = 23;
     // Any project's: its name on Cloud, or its folder's on this Mac.
     const rename = 24;
+    // A site on a server's.
+    const copy_address = 25;
+    const sign_out_server = 26;
 };
 
 /// What a Home item is.
 const Ref = union(enum) {
     local: []const u8,
+    /// A site on a server, by its place in `servers.list`.
+    server: usize,
     cloud: struct {
         space: usize,
         project: usize,
@@ -95,6 +103,8 @@ const Tab = struct {
     url: ?[]const u8 = null,
     /// A project's tab: its page under a strip (Overview, Admin, Site, its apps).
     project: ?*ProjectTab = null,
+    /// A site on a server's tab: its admin, `url` its address.
+    server: bool = false,
 };
 
 /// What a project's tab is: its folder on this Mac and its address on Cloud (either may be
@@ -152,6 +162,9 @@ var view: home.View = .all;
 var layout: home.Layout = .grid;
 var scroll: f32 = 0;
 var cloud: Cloud = undefined;
+var servers: servers_module.Servers = undefined;
+/// The address typed in Add site.
+var server_field: ui.TextField = undefined;
 var updater: updating.Updater = undefined;
 /// `updater` is set up (the menus are built once before it is).
 var updater_ready = false;
@@ -185,6 +198,8 @@ var open_sheet: ?enum {
     rename,
     /// Update, or Make Cloud compatible: a site moved to the Publr Cloud runs.
     upgrade,
+    /// Add site: a site on a server, by its address.
+    add_server,
 } = null;
 /// The project tab and the app the app sheets are for.
 var app_tab: usize = 0;
@@ -347,10 +362,23 @@ pub fn main(init: std.process.Init) !void {
     app_path_field = .init(gpa);
     rename_field = .init(gpa);
     address_field = .init(gpa);
+    server_field = .init(gpa);
     admin_field = .init(gpa);
     prompt_field = .init(gpa);
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
+    var servers_path: [1024]u8 = undefined;
+    servers = .{
+        .gpa = gpa,
+        .io = io,
+        .env = env,
+        .publr = sites.command_path,
+        .path = gpa.dupe(u8, statePath(&servers_path, "servers")) catch "",
+        .changed = serversChanged,
+        .added = serverAdded,
+        .no_browser = cloud.no_browser,
+    };
+    servers.load();
     cloud.refresh();
     updater = .{
         .gpa = gpa,
@@ -397,6 +425,7 @@ pub fn main(init: std.process.Init) !void {
     thumbs.loadSaved(names[0..n]);
     for (sites.list.items) |s| if (s.running) thumbs.take(s.name, s.address);
     thumbs.loadSaved(cloudThumbNames());
+    takeServerThumbs();
     // Where every site stands against Cloud's release, asked off the main thread.
     checkStandings(true);
 
@@ -427,6 +456,15 @@ pub fn main(init: std.process.Init) !void {
             const site = if (std.mem.indexOfScalar(u8, arg, ':')) |c| arg[0..c] else arg;
             auto_deploy = std.mem.endsWith(u8, arg, ":auto");
             if (sites.find(site) != null) deploy_after_sign_in = gpa.dupe(u8, site) catch null;
+        }
+        // `add-server[:<address>[:auto]]`: Self hosted with Add site open, the address typed;
+        // `auto` presses Add site at once (tests; `DESKTOP_NO_BROWSER` prints the approve link).
+        if (std.mem.startsWith(u8, o, "add-server")) {
+            const auto = std.mem.endsWith(u8, arg, ":auto");
+            setView(.servers);
+            openAddServer();
+            server_field.set(if (auto) arg[0 .. arg.len - ":auto".len] else arg);
+            if (auto) servers.add(server_field.value());
         }
         // `menu:<site>`: the site card's menu open, as a right click opens it.
         if (std.mem.startsWith(u8, o, "menu")) {
@@ -518,6 +556,13 @@ fn buildMenus() void {
             .key = "w",
             .tag = Tag.close_tab,
         },
+        .{
+            .separator = true,
+        },
+        .{
+            .title = menuTitle(&names[2], translated("Add Self-Hosted Site\u{2026}")),
+            .tag = Tag.add_server,
+        },
     });
     platform.setMenu("View", &.{
         .{
@@ -596,8 +641,10 @@ fn viewItems() []const home.Item {
         .all => {
             for (sites.list.items) |s| addLocal(a, s.name);
             addUnlinked(a, null);
+            addServers(a);
             groupItems(a);
         },
+        .servers => addServers(a),
         // On this Mac: sites no one else sees. A shared site's copy is the shared site's.
         .local => {
             for (sites.list.items) |s| if (s.live.len == 0) addLocal(a, s.name);
@@ -633,6 +680,7 @@ fn groupItems(a: std.mem.Allocator) void {
             it.group = if (s.live.len > 0) translated("Shared on Cloud") else shortFolder(a, siteWhere(s));
         },
         .cloud => it.group = translated("Shared on Cloud"),
+        .server => it.group = translated("Self hosted"),
     };
 }
 
@@ -856,7 +904,7 @@ fn counts() struct {
         if (!hasLocalCopy(p)) unlinked += 1;
     };
     return .{
-        .all = sites.list.items.len + unlinked,
+        .all = sites.list.items.len + unlinked + servers.list.items.len,
         .local = mine,
         .cloud = on_cloud,
         .dev = dev,
@@ -954,6 +1002,7 @@ fn homeState() home.State {
         .all_count = counted.all,
         .local_count = counted.local,
         .dev_count = counted.dev,
+        .servers_count = servers.list.items.len,
         .cloud_count = counted.cloud,
         .spaces = spaceList(),
         .folders = folders,
@@ -977,6 +1026,7 @@ fn homeState() home.State {
             .folder => |i| if (i < folders.len) folders[i].name else translated("On this Mac"),
             .cloud => translated("Shared on Cloud"),
             .dev => translated("Dev builds"),
+            .servers => translated("Self hosted"),
             .space => |i| if (i < cloud.spaces.len) cloud.spaces[i].name else translated("On Cloud"),
             .settings => translated("Settings"),
         },
@@ -1006,6 +1056,7 @@ fn menuItems(of: @FieldType(@typeInfo(@TypeOf(menu)).optional.child, "of")) []co
         .item => |r| switch (r) {
             .local => |name| siteMenu(name),
             .cloud => projectMenu(),
+            .server => serverMenu(),
         },
         .account => accountMenu(),
     };
@@ -1310,6 +1361,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
                 .item => |r| switch (r) {
                     .local => |name| act(name, tag),
                     .cloud => |c| actProject(c.space, c.project, tag),
+                    .server => |i| actServer(i, tag),
                 },
                 .account => actAccount(tag),
             }
@@ -1318,6 +1370,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
         .all => setView(.all),
         .local => setView(.local),
         .dev => setView(.dev),
+        .servers => setView(.servers),
         .folder => |i| setView(.{
             .folder = i,
         }),
@@ -1343,9 +1396,11 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
                 // Command-click: the site itself, in the browser, not its tab.
                 .local => |name| viewInBrowser(name),
                 .cloud => |c| actProject(c.space, c.project, Action.view_live),
+                .server => |k| actServer(k, Action.view_site),
             } else switch (r) {
                 .local => |name| openLocal(name),
                 .cloud => |c| openProject(c.space, c.project),
+                .server => |k| openServer(k),
             }
         },
         .item_menu => |i| menu = .{
@@ -1355,7 +1410,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
             .x = @floatCast(m.x),
             .y = @floatCast(m.y + 8),
         },
-        .new_site => openNewSite(),
+        .new_site => if (view == .servers) openAddServer() else openNewSite(),
         .sign_in => if (cloud.status == .signed_out) cloud.signIn(),
         .account => menu = .{
             .of = .account,
@@ -2139,6 +2194,180 @@ fn openLocal(name: []const u8) void {
     openProjectTab(shownName(s), name, s.live, spaceOf(s.live));
 }
 
+// Sites on servers: self-hosted sites, opened by address (`servers.zig`). A card under Self
+// hosted, a tab of its own holding its admin, signed in through a one-time link the site
+// makes for this computer's device.
+
+/// The thumbnail's name of a site on a server: "server-<host>".
+fn serverThumbName(buf: []u8, address: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "server-{s}", .{servers_module.hostOf(address)}) catch "";
+}
+
+/// Pictures of the sites on servers: their live home pages.
+fn takeServerThumbs() void {
+    const a = frame_arena.allocator();
+    var names: std.ArrayList([]const u8) = .empty;
+    for (servers.list.items) |address| {
+        var nb: [256]u8 = undefined;
+        names.append(a, a.dupe(u8, serverThumbName(&nb, address)) catch continue) catch {};
+    }
+    thumbs.loadSaved(names.items);
+    for (servers.list.items) |address| {
+        var nb: [256]u8 = undefined;
+        thumbs.take(serverThumbName(&nb, address), address);
+    }
+}
+
+fn addServers(a: std.mem.Allocator) void {
+    for (servers.list.items, 0..) |address, i| {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const thumb = if (thumbs.key(&kb, serverThumbName(&nb, address))) |key| a.dupe(u8, key) catch null else null;
+        const host = servers_module.hostOf(address);
+        items.append(gpa, .{
+            .name = host,
+            .detail = if (servers.signedIn(i)) host else translated("Signed out"),
+            .kind = .server,
+            .running = servers.signedIn(i),
+            .thumb = thumb,
+        }) catch return;
+        item_refs.append(gpa, .{
+            .server = i,
+        }) catch {};
+    }
+}
+
+fn serverMenu() []const home.MenuItem {
+    const list = [_]home.MenuItem{
+        .{
+            .title = translated("Open"),
+            .tag = Action.open,
+        },
+        .{
+            .title = translated("View site"),
+            .tag = Action.view_site,
+        },
+        .{
+            .title = translated("Copy address"),
+            .tag = Action.copy_address,
+        },
+        .{
+            .separator = true,
+        },
+        .{
+            .title = translated("Sign out"),
+            .tag = Action.sign_out_server,
+        },
+    };
+    @memcpy(menu_items[0..list.len], &list);
+    return menu_items[0..list.len];
+}
+
+fn actServer(i: usize, tag: u32) void {
+    if (i >= servers.list.items.len) return;
+    const address = servers.list.items[i];
+    var buf: [1024]u8 = undefined;
+    switch (tag) {
+        Action.open => openServer(i),
+        Action.view_site => platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{address}, 0) catch return),
+        Action.copy_address => platform.setClipboardText(address),
+        Action.sign_out_server => {
+            for (tabs.items, 0..) |t, k| if (t.server and servers_module.sameSite(t.url.?, address)) {
+                closeTab(k);
+                break;
+            };
+            servers.remove(address);
+        },
+        else => {},
+    }
+    redrawAll();
+}
+
+/// The site's tab (its tab again when open): its admin, signed in when the site makes a
+/// link for this computer, else its own login.
+fn openServer(i: usize) void {
+    if (i >= servers.list.items.len) return;
+    openServerAddress(servers.list.items[i]);
+}
+
+fn openServerAddress(address: []const u8) void {
+    for (tabs.items, 0..) |t, k| if (t.server and servers_module.sameSite(t.url.?, address)) return showTab(k);
+    const web = window.addWebView() catch return;
+    web.addUserScript(location_script);
+    tabs.append(gpa, .{
+        .name = gpa.dupe(u8, servers_module.hostOf(address)) catch return,
+        .web = web,
+        .url = gpa.dupe(u8, address) catch return,
+        .server = true,
+    }) catch return;
+    showTab(tabs.items.len - 1);
+    servers.link(address, serverLinked);
+}
+
+/// The site's link came back: its tab loads it, or the admin's own login when there is none.
+fn serverLinked(address: []const u8, url: ?[]const u8) void {
+    if (servers.no_browser) std.debug.print("desktop: {s} opens {s}\n", .{ address, if (url != null) "signed in" else "its login" });
+    for (tabs.items) |t| if (t.server and servers_module.sameSite(t.url.?, address)) {
+        const a = frame_arena.allocator();
+        const target = url orelse std.fmt.allocPrint(a, "{s}/admin", .{std.mem.trimEnd(u8, address, "/")}) catch return;
+        t.web.loadUrl(a.dupeSentinel(u8, target, 0) catch return);
+        return;
+    };
+}
+
+fn openAddServer() void {
+    leaveWebPage();
+    open_sheet = .add_server;
+    if (servers.adding == null) {
+        server_field.set("");
+        servers.clearProblem();
+    }
+    sheet_hover = .none;
+    window.setTextInput(true);
+    redrawAll();
+}
+
+fn addServerState(fields: *[2]sheet.Field) sheet.State {
+    const size = window.size();
+    const typed = std.mem.trim(u8, server_field.value(), " ");
+    fields[0] = .{
+        .label = translated("Address"),
+        .field = &server_field,
+        .placeholder = "shop.example.com",
+        .note = if (servers.problem) |pr| .{
+            .text = translated(pr),
+            .kind = .bad,
+        } else .{
+            .text = translated("Your browser opens the site, where you sign in and approve Publr Desktop."),
+        },
+    };
+    return .{
+        .title = translated("Add self-hosted site"),
+        .description = translated("A Publr you run on your own server. Desktop opens its admin, signed in; it never changes or updates the site."),
+        .fields = fields[0..1],
+        .primary = translated("Add site"),
+        .primary_enabled = typed.len > 0 and servers.adding == null,
+        .busy = if (servers.adding != null) translated("Approve Publr Desktop in your browser\u{2026}") else null,
+        .hover = sheet_hover,
+        .window_width = @floatCast(size.w),
+        .window_height = @floatCast(size.h),
+    };
+}
+
+fn serversChanged() void {
+    redrawAll();
+}
+
+/// Signed in to a site on a server: the sheet closes and its tab opens.
+fn serverAdded(address: []const u8) void {
+    if (open_sheet == .add_server) closeSheet();
+    var nb: [256]u8 = undefined;
+    thumbs.take(serverThumbName(&nb, address), address);
+    view = .servers;
+    platform.activate();
+    openServerAddress(address);
+}
+
 /// A site on this Mac in the browser: a linked folder's live site; any other's own. A stopped
 /// site opens in its tab instead, where the person starts it.
 fn viewInBrowser(name: []const u8) void {
@@ -2697,6 +2926,7 @@ fn sheetState(fields: *[2]sheet.Field) sheet.State {
     if (open_sheet == .deploy) return deployState(fields);
     if (open_sheet == .deployed) return deployedState();
     if (open_sheet == .upgrade) return upgradeState();
+    if (open_sheet == .add_server) return addServerState(fields);
     var state = if (new_where == .cloud and cloudOffered()) projectState(fields) else localState(fields);
     if (cloudOffered()) state.choice = .{
         .label = translated("Where"),
@@ -2807,6 +3037,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
 
 fn sheetField() *ui.TextField {
     if (open_sheet == .deploy) return &address_field;
+    if (open_sheet == .add_server) return &server_field;
     if (open_sheet == .admin) return &admin_field;
     if (open_sheet == .new_project and sheet_focus == 1) return &slug_field;
     if (open_sheet == .edit_app) return if (sheet_focus == 1) &app_path_field else &app_label_field;
@@ -2816,7 +3047,7 @@ fn sheetField() *ui.TextField {
 
 /// The sheet takes typing (the deployed and welcome sheets have no field).
 fn sheetTypes() bool {
-    return open_sheet != .deployed and open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and sheet_busy == null and deploy_job == null;
+    return open_sheet != .deployed and open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and sheet_busy == null and deploy_job == null and !(open_sheet == .add_server and servers.adding != null);
 }
 
 fn fieldChanged() void {
@@ -2849,6 +3080,7 @@ fn primaryAction() void {
         },
         .deploy => startDeploy(),
         .upgrade => startUpgrade(),
+        .add_server => servers.add(server_field.value()),
         .deployed => {
             var buf: [512]u8 = undefined;
             platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{deployed_address}, 0) catch return);
@@ -3594,6 +3826,8 @@ fn projectPage(i: usize) project.State {
             .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}),
             .local => if (local.?.running) translated("Running on this Mac") else translated("Stopped"),
             .cloud => translated("Live on Cloud"),
+            // A site on a server has a tab of its own, never a project's.
+            .server => unreachable,
         },
         .running = if (kind == .local) local.?.running else state != .failed,
         .changed = kind == .both and (state == .unsent or state == .waiting),
@@ -4127,6 +4361,11 @@ fn onMenu(_: ?*anyopaque, tag: u32) void {
         Tag.close_tab => if (active) |i| closeTab(i) else window.close(),
         Tag.refresh_sites => refreshAll(),
         Tag.settings => openSettings(),
+        Tag.add_server => {
+            showHome();
+            setView(.servers);
+            openAddServer();
+        },
         Tag.updates => {
             if (updater.state == .ready) return updater.restart();
             updater.check();
@@ -4163,6 +4402,12 @@ fn openInBrowser(t: Tab) void {
 /// link on this Mac, Cloud's one-time sign-on for a project there. `address` is what opens
 /// when Desktop is not signed in to Cloud (empty: the live site at `path`).
 fn openPathInBrowser(t: Tab, path: []const u8, address: []const u8) void {
+    // A site on a server: the page itself; the browser keeps its own sign-in there.
+    if (t.server) {
+        var buf: [2048]u8 = undefined;
+        const base = std.mem.trimEnd(u8, t.url.?, "/");
+        return platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ base, path }, 0) catch return);
+    }
     const pt = t.project orelse return sites.openInBrowser(t.name, path);
     if (pt.live.len == 0) return sites.openInBrowser(if (pt.folder.len > 0) pt.folder else t.name, path);
     if (cloud.token == null) {
@@ -4271,6 +4516,7 @@ test {
     _ = home;
     _ = project;
     _ = sites_module;
+    _ = servers_module;
     _ = settings;
     _ = i18n;
     _ = apps_edit;

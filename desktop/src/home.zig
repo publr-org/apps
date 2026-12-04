@@ -42,6 +42,8 @@ pub const Kind = enum {
     cloud,
     /// On Cloud, its working copy on this Mac.
     both,
+    /// A self-hosted site on its owner's server, opened by address (`servers.zig`).
+    server,
 };
 
 /// A pill on a card: a development build of Publr made it, or its update failed.
@@ -77,6 +79,8 @@ pub const View = union(enum) {
     folder: usize,
     /// Sites a development build of Publr made, listed when there are some.
     dev,
+    /// Self-hosted sites, on their owners' servers.
+    servers,
     /// Not a filter: the Settings page beside the sidebar (`settings.zig` draws it).
     settings,
 };
@@ -125,6 +129,7 @@ pub const Target = union(enum) {
     space: usize,
     folder: usize,
     dev,
+    servers,
     settings,
     show_grid,
     show_list,
@@ -151,6 +156,8 @@ pub const State = struct {
     cloud_count: usize,
     /// Sites a development build made; their row shows only when there are some.
     dev_count: usize = 0,
+    /// Sites on servers this computer opens.
+    servers_count: usize = 0,
     spaces: []const Space,
     /// The folders sites on this Mac are in, as people read them (`~/Publr`), with their
     /// counts.
@@ -410,9 +417,14 @@ fn spaceRect(s: State, i: usize) ui.Rect {
     return r;
 }
 
+/// Self hosted, under Shared on Cloud and its spaces.
+fn serversRect(s: State) ui.Rect {
+    return navRect(s, 4 + foldersListed(s) + spacesListed(s));
+}
+
 /// Dev builds, last, when there are some.
 fn devRect(s: State) ui.Rect {
-    return navRect(s, 4 + foldersListed(s) + spacesListed(s));
+    return navRect(s, 5 + foldersListed(s) + spacesListed(s));
 }
 
 /// Spaces are filters of their own only when there are several.
@@ -425,12 +437,13 @@ const button_text: ui.TextStyle = .{
     .weight = 500,
 };
 
-fn newLabel() []const u8 {
-    return translated("New project");
+/// New project; on the servers' view, Add site (a site on a server is added, never made).
+fn newLabel(s: State) []const u8 {
+    return if (s.view == .servers) translated("Add site") else translated("New project");
 }
 
 fn newSiteRect(s: State, u: *ui.Ui) ui.Rect {
-    const w = u.measure(newLabel(), button_text) + 28 + 22;
+    const w = u.measure(newLabel(s), button_text) + 28 + 22;
     return .{
         .x = s.width - pad - w,
         .y = s.top + header_height + 30,
@@ -513,6 +526,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
                 if (spaceRect(s, i).contains(x, y)) return .{ .space = i };
             }
         }
+        if (serversRect(s).contains(x, y)) return .servers;
         if (s.dev_count > 0 and devRect(s).contains(x, y)) return .dev;
         return .none;
     }
@@ -550,6 +564,7 @@ pub fn targetRect(s: State, u: *ui.Ui, t: Target) ?ui.Rect {
         .folder => |i| folderRect(s, i),
         .cloud => sharedRect(s),
         .dev => devRect(s),
+        .servers => serversRect(s),
         .space => |i| spaceRect(s, i),
         .show_grid => layoutRect(s, .grid),
         .show_list => layoutRect(s, .list),
@@ -658,6 +673,8 @@ fn drawSidebar(u: *ui.Ui, s: State, t: *const Theme) !void {
         };
         try navItem(u, t, spaceRect(s, i), icons.folder, sp.name, std.fmt.bufPrint(&cb, "{d}", .{sp.count}) catch null, selected, same(s.hover, .{ .space = i }));
     };
+    var sb: [16]u8 = undefined;
+    try navItem(u, t, serversRect(s), icons.stack, translated("Self hosted"), if (s.servers_count > 0) std.fmt.bufPrint(&sb, "{d}", .{s.servers_count}) catch null else null, s.view == .servers, same(s.hover, .servers));
     if (s.dev_count > 0) {
         var db: [16]u8 = undefined;
         try navItem(u, t, devRect(s), icons.code, translated("Dev builds"), std.fmt.bufPrint(&db, "{d}", .{s.dev_count}) catch null, s.view == .dev, same(s.hover, .dev));
@@ -881,7 +898,7 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
         .y = n.y,
         .w = n.w - 36 - 14,
         .h = n.h,
-    }, newLabel(), .{
+    }, newLabel(s), .{
         .size = button_text.size,
         .weight = button_text.weight,
         .color = t.on_primary,
@@ -896,6 +913,7 @@ fn drawContent(u: *ui.Ui, s: State, t: *const Theme) !void {
             .all => translated("No projects yet. New project makes one."),
             .local => translated("No projects on this Mac yet. New project makes one."),
             .dev => "",
+            .servers => translated("No self-hosted sites yet. Add site opens one by its address: a Publr you run on your own server."),
             .folder => translated("No projects in this folder yet."),
             .cloud => translated("Nothing shared on Cloud yet. Share on Cloud, from a project's menu, puts one there."),
             .space => translated("No projects in this space yet. New project makes one."),
@@ -997,6 +1015,7 @@ fn marksOf(kind: Kind) []const []const u8 {
         .cloud => &.{icons.globe},
         // Shared: the Cloud site is the site, whether or not this Mac holds a copy.
         .both => &.{icons.globe},
+        .server => &.{icons.stack},
     };
 }
 
