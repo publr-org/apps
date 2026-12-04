@@ -1,32 +1,13 @@
 //! Deploying a local site to Publr Cloud, off the main thread: `publr deploy`, the command
-//! Desktop carries, run in the site's folder. It exports the site with its own Publr, uploads
-//! it in parts, makes the project at the chosen address and links the folder (`cloud.json`);
-//! its `--progress json` lines say how far it is.
+//! Desktop carries, run in the site's folder. It makes the project on Cloud first (Cloud shows
+//! it arriving), exports the site with its own Publr, uploads it, and links the folder
+//! (`cloud.json`); its `--progress json` records say how far it is (`move.zig`).
 
 const std = @import("std");
 const platform = @import("platform");
+const moving = @import("move.zig");
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
-
-pub const Stage = enum(u8) {
-    packing,
-    uploading,
-    starting,
-    done,
-    failed,
-};
-
-/// What the sheet shows while it runs (written by the job, read each frame).
-pub const Progress = struct {
-    stage: std.atomic.Value(u8) = .init(@backingInt(Stage.packing)),
-    /// Bytes: `usize`, which a 32-bit target (the web build) can still load atomically.
-    sent: std.atomic.Value(usize) = .init(0),
-    total: std.atomic.Value(usize) = .init(0),
-
-    pub fn get(p: *const Progress) Stage {
-        return @fromBackingInt(@intCast(p.stage.load(.acquire)));
-    }
-};
 
 pub const Job = struct {
     gpa: std.mem.Allocator,
@@ -38,9 +19,9 @@ pub const Job = struct {
     base: []const u8,
     token: []const u8,
     space: []const u8,
+    /// The site's name on this Mac: the key its steps are told by.
     name: []const u8,
     slug: []const u8,
-    progress: *Progress,
     /// The live site's and its admin's addresses, or what went wrong.
     address: []const u8 = "",
     admin: []const u8 = "",
@@ -48,11 +29,10 @@ pub const Job = struct {
     project: []const u8 = "",
     project_id: []const u8 = "",
     arena: std.heap.ArenaAllocator,
+    /// Each step and its bytes, on the main thread.
+    told: *const fn (name: []const u8, state: moving.State) void,
+    /// The end, on the main thread.
     done: *const fn (job: *Job) void,
-    /// The command's progress page, once it names it; `shown` is called with it on the main
-    /// thread.
-    page: [:0]const u8 = "",
-    shown: *const fn (job: *Job) void,
 
     pub fn start(self: *Job) !void {
         try platform.spawn(run, .{self});
@@ -65,7 +45,6 @@ pub const Job = struct {
                 else => translated("Publr Cloud could not be reached."),
             };
         };
-        self.progress.stage.store(@backingInt(if (self.problem == null) Stage.done else Stage.failed), .release);
         platform.runOnMain(self, finish);
     }
 
@@ -74,14 +53,8 @@ pub const Job = struct {
         self.done(self);
     }
 
-    fn pageNamed(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *Job = @ptrCast(@alignCast(ctx));
-        self.shown(self);
-    }
-
-    /// `publr deploy` in the site's folder, the command Desktop carries: it exports the site
-    /// with the site's own Publr, uploads it in parts, makes the project and links the
-    /// folder (`cloud.json`). Its `--progress json` lines drive the sheet.
+    /// `publr deploy --progress json --no-open` in the site's folder, the command Desktop
+    /// carries; its records drive the dashboard, its last one says how it ended.
     fn steps(self: *Job) !void {
         const a = self.arena.allocator();
         var env = try self.env.clone(a);
@@ -95,6 +68,7 @@ pub const Job = struct {
                 "--name",     self.name,
                 "--cloud",    self.base,
                 "--progress", "json",
+                "--no-open",
             },
             .cwd = .{
                 .path = self.site_dir,
@@ -106,58 +80,24 @@ pub const Job = struct {
         });
         var buffer: [4096]u8 = undefined;
         var reader = child.stdout.?.readerStreaming(self.io, &buffer);
-        const Event = struct {
-            stage: []const u8 = "",
-            done: u64 = 0,
-            total: u64 = 0,
-            address: []const u8 = "",
-            admin: []const u8 = "",
-            project: []const u8 = "",
-            project_id: []const u8 = "",
-            @"error": []const u8 = "",
-            message: []const u8 = "",
-            url: []const u8 = "",
-        };
-        var failed: ?Event = null;
-        while (reader.interface.takeDelimiter('\n') catch null) |line| {
-            const event = std.json.parseFromSliceLeaky(Event, a, line, .{
-                .ignore_unknown_fields = true,
-                .allocate = .alloc_always,
-            }) catch continue;
-            // The progress page, shown in the project's tab while the deploy goes on.
-            if (std.mem.eql(u8, event.stage, "page") and event.url.len > 0 and self.page.len == 0) {
-                self.page = a.dupeSentinel(u8, event.url, 0) catch continue;
-                platform.runOnMain(self, pageNamed);
-                continue;
-            }
-            const stage = std.meta.stringToEnum(Stage, event.stage) orelse continue;
-            switch (stage) {
-                .uploading => {
-                    self.progress.total.store(@intCast(event.total), .release);
-                    self.progress.sent.store(@intCast(event.done), .release);
-                },
-                .done => {
-                    self.address = event.address;
-                    self.admin = event.admin;
-                    self.project = event.project;
-                    self.project_id = event.project_id;
-                },
-                .failed => failed = event,
-                else => {},
-            }
-            if (stage != .failed) self.progress.stage.store(@backingInt(stage), .release);
-        }
+        const last = moving.follow(self.gpa, a, &reader.interface, self.name, self.told);
         var errors: [4096]u8 = undefined;
         var err_reader = child.stderr.?.readerStreaming(self.io, &errors);
         const said = err_reader.interface.allocRemaining(a, .limited(1 << 16)) catch "";
         const term = try child.wait(self.io);
+        if (last) |record| if (std.mem.eql(u8, record.phase, "ready")) {
+            self.address = record.address;
+            self.admin = record.admin;
+            self.project = record.project;
+            self.project_id = record.project_id;
+        };
         if (term == .exited and term.exited == 0 and self.address.len > 0) return;
         if (said.len > 0) std.debug.print("desktop: publr deploy: {s}\n", .{said});
-        if (failed) |f| {
-            const known = problemFor(f.@"error");
-            self.problem = if (known.len > 0) known else if (f.message.len > 0) f.message else translated("Publr Cloud did not make the project.");
+        if (last) |record| if (record.problem.len > 0) {
+            const known = problemFor(record.problem);
+            self.problem = if (known.len > 0) known else record.problem;
             return;
-        }
+        };
         // The command's first line says why; its last only names the error.
         var lines = std.mem.tokenizeScalar(u8, said, '\n');
         const first = std.mem.trim(u8, lines.next() orelse "", " \r\t");
@@ -191,30 +131,14 @@ fn problemFor(code: []const u8) []const u8 {
     };
 }
 
-/// The deploy link a folder carries (`cloud.json`), if it was deployed.
-pub const Link = struct {
-    address: []const u8 = "",
-    admin: []const u8 = "",
-    slug: []const u8 = "",
-};
-
-pub fn readLink(a: std.mem.Allocator, io: std.Io, site_dir: []const u8) ?Link {
-    const path = std.fs.path.join(a, &.{ site_dir, "cloud.json" }) catch return null;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024)) catch return null;
-    return std.json.parseFromSliceLeaky(Link, a, bytes, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch null;
-}
-
-/// A job run with `publr` standing in as a script that prints `events` and exits `code`.
-fn tryDeploy(events: []const u8, code: u8) !struct {
+/// A job run with `publr` standing in as a script that prints `records` and exits `code`.
+fn tryDeploy(records: []const u8, code: u8) !struct {
     Job,
     std.heap.ArenaAllocator,
 } {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
-    const script = try std.fmt.allocPrint(std.testing.allocator, "#!/bin/sh\ncat <<'END'\n{s}END\nexit {d}\n", .{ events, code });
+    const script = try std.fmt.allocPrint(std.testing.allocator, "#!/bin/sh\ncat <<'END'\n{s}END\nexit {d}\n", .{ records, code });
     defer std.testing.allocator.free(script);
     try tmp.dir.writeFile(io, .{
         .sub_path = "publr",
@@ -229,8 +153,6 @@ fn tryDeploy(events: []const u8, code: u8) !struct {
     const a = arena.allocator();
     const env = try a.create(std.process.Environ.Map);
     env.* = .init(a);
-    const progress = try a.create(Progress);
-    progress.* = .{};
     var job: Job = .{
         .gpa = std.testing.allocator,
         .io = io,
@@ -242,35 +164,29 @@ fn tryDeploy(events: []const u8, code: u8) !struct {
         .space = "s",
         .name = "n",
         .slug = "x",
-        .progress = progress,
         .arena = .init(a),
+        .told = undefined,
         .done = undefined,
-        .shown = undefined,
     };
     job.steps() catch {};
     return .{ job, arena };
 }
 
-test "a deploy follows the command's events: progress, then the project" {
+test "a deploy ends with the project its last record names" {
     const job, var arena = try tryDeploy(
-        \\{"stage":"packing"}
-        \\{"stage":"uploading","done":5,"total":10}
-        \\{"stage":"starting"}
-        \\{"stage":"done","address":"https://x.publr.app","admin":"https://x--admin.publr.app/admin","project":"p","project_id":"q"}
+        \\Deploying n
+        \\{"direction":"up","name":"n","phase":"ready","address":"https://x.publr.app","admin":"https://x--admin.publr.app/admin","slug":"x","project":"p","project_id":"q","enter":"https://x--admin.publr.app/auth/sign-on?code=c"}
         \\
     , 0);
     defer arena.deinit();
     try std.testing.expect(job.problem == null);
     try std.testing.expectEqualStrings("https://x.publr.app", job.address);
     try std.testing.expectEqualStrings("q", job.project_id);
-    try std.testing.expectEqual(@as(usize, 10), job.progress.total.load(.acquire));
-    try std.testing.expectEqual(Stage.done, job.progress.get());
 }
 
 test "a refused deploy says why, in Desktop's words when Cloud named the reason" {
     const job, var arena = try tryDeploy(
-        \\{"stage":"packing"}
-        \\{"stage":"failed","error":"Conflict","message":"taken"}
+        \\{"direction":"up","name":"n","phase":"failed","problem":"Conflict"}
         \\
     , 1);
     defer arena.deinit();

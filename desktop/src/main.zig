@@ -1,8 +1,9 @@
-//! Publr Desktop: one window, a tab per open site. The bar and Home (every site, laid out
-//! as PublrDesign's file browser) are drawn by Desktop itself with the native `ui`; each
-//! tab is the site's admin, signed in, in the system's web view. Local sites, their
-//! servers and the signed-in links come from the `publr` command's core (`publr_cli`), the
-//! same folders the command lists (`.agents/specs/publr-cli.md`).
+//! Publr Desktop: one window, a tab per open project. The bar, Home (every site, laid out as
+//! PublrDesign's file browser) and each project's dashboard are drawn by Desktop itself with
+//! the native `ui`; every page of a site, its admin and its front end alike, opens in the
+//! person's browser, signed in where Desktop can sign it in. Local sites, their servers and
+//! the signed-in links come from the `publr` command's core (`publr_cli`), the same folders
+//! the command lists (`.agents/specs/publr-cli.md`).
 
 const std = @import("std");
 const platform = @import("platform");
@@ -31,6 +32,7 @@ const translated_count = i18n.translated_count;
 const fill = i18n.fill;
 const Cloud = @import("cloud.zig").Cloud;
 const deploying = @import("deploy.zig");
+const moving = @import("move.zig");
 const updating = @import("update.zig");
 
 const Io = std.Io;
@@ -69,10 +71,11 @@ const Action = struct {
     const view_live_local = 8;
     const send_changes = 10;
     const open_review = 15;
-    const preview_changes = 14;
     // A Cloud project's.
     const open_project = 11;
     const view_live = 12;
+    /// Any project's admin, in the browser.
+    const open_admin = 27;
     const project_dashboard = 13;
     // The account's.
     const open_dashboard = 21;
@@ -96,42 +99,33 @@ const Ref = union(enum) {
     },
 };
 
+/// A project's tab: its dashboard.
 const Tab = struct {
     name: []const u8,
-    web: *platform.WebView,
-    /// A Cloud project's tab: its admin's address (a local site's tab signs in through `p`).
-    url: ?[]const u8 = null,
-    /// A project's tab: its page under a strip (Overview, Admin, Site, its apps).
-    project: ?*ProjectTab = null,
-    /// A site on a server's tab: its admin, `url` its address.
-    server: bool = false,
+    project: *ProjectTab,
 };
 
 /// What a project's tab is: its folder on this Mac and its address on Cloud (either may be
-/// empty), and what it shows.
+/// empty), and what its dashboard shows.
 const ProjectTab = struct {
     arena: std.heap.ArenaAllocator,
     folder: []const u8 = "",
     live: []const u8 = "",
     space: []const u8 = "",
     apps: []const project.App = &.{},
-    page: project.Page = .overview,
-    /// Signed in to its Cloud admin in this tab already (one sign-on a tab).
-    signed: bool = false,
     /// Its "more" menu is open.
     menu_open: bool = false,
     /// Its folder's path was just copied.
     copied: bool = false,
-    /// How far its Overview is scrolled.
+    /// How far its dashboard is scrolled.
     scroll: f32 = 0,
     /// Its Advanced details are unfolded (for this run only).
     advanced: bool = false,
-    /// Being cloned to this Mac now.
-    cloning: bool = false,
+    /// A move going on or just ended (Clone to this Mac, Share on Cloud); its problem in
+    /// `arena`.
+    move: ?moving.State = null,
     /// Its apps being asked of the Publr it lives on.
     apps_loading: bool = false,
-    /// What the last clone said when it failed; shown in place of the status.
-    note: []const u8 = "",
 };
 
 const Hover = union(enum) {
@@ -182,8 +176,6 @@ var open_sheet: ?enum {
     /// New project: on this Mac or on Cloud (`new_where`).
     new_project,
     deploy,
-    /// The site is live: where, and its buttons.
-    deployed,
     /// Settings' admin for new sites.
     admin,
     /// The first time Desktop opens: Publr Cloud, or an email of your own.
@@ -236,12 +228,9 @@ const project_languages = [_]struct {
         .label = "Polski",
     },
 };
-var deploy_progress: deploying.Progress = .{};
+/// `DESKTOP_OPEN=deploy:<site>:auto`: Share pressed at once and each step printed (tests).
 var auto_deploy = false;
-var last_stage: ?deploying.Stage = null;
 var deploy_job: ?*deploying.Job = null;
-/// The live site's address once deployed (the sheet's last step).
-var deployed_address: []const u8 = "";
 var env_map: *const std.process.Environ.Map = undefined;
 var home_dir: []const u8 = "";
 /// Deploy: the site going up, its address field, and what Cloud said of the address.
@@ -294,25 +283,6 @@ var items: std.ArrayList(home.Item) = .empty;
 var item_refs: std.ArrayList(Ref) = .empty;
 
 var self_test = false;
-/// `DESKTOP_TIMING=<site>`: opens the site, walks `timing_pages`, prints how long each
-/// took in the web view and how long drawing Home takes; then quits.
-var timing_site: ?[]const u8 = null;
-var timing_step: usize = 0;
-const timing_pages = [_][:0]const u8{ "/admin/content", "/admin/media", "/admin/content", "/admin" };
-const timing_script =
-    \\addEventListener('load', () => requestAnimationFrame(() => setTimeout(() => {
-    \\  const n = performance.getEntriesByType('navigation')[0];
-    \\  const fcp = performance.getEntriesByName('first-contentful-paint')[0];
-    \\  const r = (v) => Math.round(v);
-    \\  webkit.messageHandlers.native.postMessage(JSON.stringify({
-    \\    page: location.pathname, request: r(n.requestStart), first_byte: r(n.responseStart),
-    \\    html_done: r(n.responseEnd), interactive: r(n.domInteractive),
-    \\    dom_ready: r(n.domContentLoadedEventEnd), loaded: r(n.loadEventEnd),
-    \\    first_paint: fcp ? r(fcp.startTime) : null,
-    \\    resources: performance.getEntriesByType('resource').length,
-    \\  }));
-    \\}, 0)));
-;
 
 pub fn main(init: std.process.Init) !void {
     gpa = std.heap.c_allocator;
@@ -322,7 +292,6 @@ pub fn main(init: std.process.Init) !void {
     home_dir = env.get("HOME") orelse return error.NoHome;
     env_map = env;
     self_test = env.get("SELF_TEST") != null;
-    timing_site = env.get("DESKTOP_TIMING");
     sites = .{
         .gpa = gpa,
         .io = io,
@@ -332,7 +301,6 @@ pub fn main(init: std.process.Init) !void {
     support_dir = try std.fs.path.join(gpa, &.{ home_dir, "Library/Application Support/Publr Desktop" });
     Io.Dir.cwd().createDirPath(io, support_dir) catch {};
     loadAppLanguage();
-    loadSidebar();
     platform.spawn(command_line.ensure, .{ gpa, io, env }) catch {};
 
     platform.init(app_name);
@@ -405,7 +373,6 @@ pub fn main(init: std.process.Init) !void {
     window = try platform.Window.create(.{
         .on_event = onEvent,
         .on_message = onMessage,
-        .on_new_window = onNewWindow,
     }, .{
         .title = app_name,
         .titlebar = .custom,
@@ -429,20 +396,10 @@ pub fn main(init: std.process.Init) !void {
     // Where every site stands against Cloud's release, asked off the main thread.
     checkStandings(true);
 
-    if (timing_site) |name| {
-        timeHome();
-        openSite(name);
-        tabs.items[tabs.items.len - 1].web.addUserScript(timing_script);
-        platform.run();
-        return;
-    }
     if (env.get("DESKTOP_VIEW")) |v| if (std.mem.eql(u8, v, "list")) {
         layout = .list;
     };
-    // The sites open last time, in their tabs; Home when there were none. `DESKTOP_HOME`:
-    // Home alone, the saved tabs left as they are (for screenshots).
-    if (env.get("DESKTOP_HOME") == null) reopenSites();
-    if (tabs.items.len == 0) showHome();
+    showHome();
     // `DESKTOP_OPEN=new-site[:text]`: the sheet open with that typed (for screenshots).
     if (env.get("DESKTOP_OPEN")) |o| {
         const arg = if (std.mem.indexOfScalar(u8, o, ':')) |c| o[c + 1 ..] else "";
@@ -492,15 +449,16 @@ pub fn main(init: std.process.Init) !void {
         openProjectTab(hostOf(live), "", live, "");
         // `DESKTOP_VIEW=clone`: its Clone to this Mac pressed.
         if (env.get("DESKTOP_VIEW")) |v| if (std.mem.eql(u8, v, "clone")) {
-            if (active) |i| if (tabs.items[i].project) |pt| startClone(pt);
+            if (active) |i| startClone(tabs.items[i].project);
         };
     }
     // `DESKTOP_VIEW=project-advanced`: the opened project's Advanced unfolded (screenshots).
     if (env.get("DESKTOP_VIEW")) |v| if (std.mem.eql(u8, v, "project-advanced")) {
-        if (active) |i| if (tabs.items[i].project) |pt| {
+        if (active) |i| {
+            const pt = tabs.items[i].project;
             pt.advanced = true;
             pt.scroll = project.maxScroll(projectPage(i));
-        };
+        }
     };
     if (env.get("DESKTOP_SIGN_IN") != null and cloud.status == .signed_out) cloud.signIn();
     welcomeIfNew();
@@ -623,7 +581,6 @@ fn barState(titles: *[64][]const u8) bar.State {
             else => .none,
         },
         .width = @floatCast(window.size().w),
-        .browser = if (active) |i| webShown(tabs.items[i]) else false,
     };
 }
 
@@ -1069,6 +1026,10 @@ fn projectMenu() []const home.MenuItem {
             .tag = Action.open_project,
         },
         .{
+            .title = translated("Open admin"),
+            .tag = Action.open_admin,
+        },
+        .{
             .title = translated("View live site"),
             .tag = Action.view_live,
         },
@@ -1124,6 +1085,10 @@ fn siteMenu(name: []const u8) []const home.MenuItem {
                 .tag = Action.open,
             },
             .{
+                .title = translated("Open admin"),
+                .tag = Action.open_admin,
+            },
+            .{
                 .title = translated("View site"),
                 .tag = Action.view_live_local,
             },
@@ -1172,6 +1137,10 @@ fn siteMenu(name: []const u8) []const home.MenuItem {
         .{
             .title = translated("Open"),
             .tag = Action.open,
+        },
+        .{
+            .title = translated("Open admin"),
+            .tag = Action.open_admin,
         },
         .{
             .title = translated("View site"),
@@ -1233,16 +1202,7 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
         else => return sheetEvent(win, event),
     };
     switch (event) {
-        .frame => {
-            // The deploy's progress moves on its own.
-            if (deploy_job != null) {
-                dirty = true;
-                const st = deploy_progress.get();
-                if (auto_deploy and last_stage != st) std.debug.print("desktop: deploy {t} {s}\n", .{ st, deployBusyText() });
-                last_stage = st;
-            }
-            if (dirty) draw();
-        },
+        .frame => if (dirty) draw(),
         .resize => redrawAll(),
         .appearance => |a| if (!theme_forced) {
             theme = themeFor(a);
@@ -1251,8 +1211,8 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
         .mouse_move => |m| setHover(win, hitAt(m.x, m.y)),
         .mouse_leave => setHover(win, .none),
         .scroll => |sc| if (active) |i| {
-            const pt = tabs.items[i].project orelse return;
-            if (pt.page != .overview or pt.menu_open) return;
+            const pt = tabs.items[i].project;
+            if (pt.menu_open) return;
             const dy: f32 = @floatCast(if (sc.precise) sc.dy else sc.dy * 10);
             const next = std.math.clamp(pt.scroll - dy, 0, project.maxScroll(projectPage(i)));
             if (next != pt.scroll) {
@@ -1269,9 +1229,7 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
             }
         },
         .key_down => |k| if (k.code == .escape) {
-            if (active) |i| if (tabs.items[i].project) |pt| {
-                pt.menu_open = false;
-            };
+            if (active) |i| tabs.items[i].project.menu_open = false;
             menu = null;
             redrawAll();
         },
@@ -1289,7 +1247,6 @@ fn hitAt(x: f64, y: f64) Hover {
         };
     }
     if (active) |i| {
-        if (tabs.items[i].project == null) return .none;
         const pt = project.hit(projectPage(i), u, x, y);
         return if (pt == .none) .none else .{
             .project = pt,
@@ -1310,14 +1267,14 @@ fn hitAt(x: f64, y: f64) Hover {
 fn setHover(win: *platform.Window, h: Hover) void {
     if (std.meta.eql(h, hover)) return;
     // "Copied" lasts while the pointer stays on it.
-    if (std.meta.eql(hover, Hover{ .project = .copy_path })) if (active) |i| if (tabs.items[i].project) |pt| {
-        pt.copied = false;
+    if (std.meta.eql(hover, Hover{ .project = .copy_path })) if (active) |i| {
+        tabs.items[i].project.copied = false;
     };
     markHover(hover, h);
     hover = h;
     win.setCursor(switch (h) {
         .bar => |b| switch (b) {
-            .home, .tab, .tab_close, .plus, .browser => .pointer,
+            .home, .tab, .tab_close, .plus => .pointer,
             else => .arrow,
         },
         .home => |t| switch (t) {
@@ -1339,13 +1296,12 @@ fn click(win: *platform.Window, m: platform.event.Mouse) void {
             .bar => if (m.clicks == 2) win.titlebarDoubleClick() else win.dragWindow(),
             .home => showHome(),
             .plus => openNewSite(),
-            .browser => if (active) |i| openInBrowser(tabs.items[i]),
             .tab => |i| showTab(i),
             .tab_close => |i| closeTab(i),
             .none => {},
         },
         .home => |t| clickHome(t, m),
-        .project => |t| if (active) |i| clickProject(i, t, m.mods),
+        .project => |t| if (active) |i| clickProject(i, t),
         .settings => |t| clickSettings(t),
     }
 }
@@ -1400,7 +1356,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
             } else switch (r) {
                 .local => |name| openLocal(name),
                 .cloud => |c| openProject(c.space, c.project),
-                .server => |k| openServer(k),
+                .server => |k| actServer(k, Action.open_admin),
             }
         },
         .item_menu => |i| menu = .{
@@ -1429,6 +1385,7 @@ fn actProject(space: usize, k: usize, tag: u32) void {
     var buf: [512]u8 = undefined;
     switch (tag) {
         Action.open_project => openProject(space, k),
+        Action.open_admin => openInBrowserAt("", p.address, "/admin"),
         Action.view_live => platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{p.address}, 0) catch return),
         Action.project_dashboard => platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}/projects/{s}", .{ cloud.base, p.slug }, 0) catch return),
         Action.rename => openRename(.{
@@ -1451,7 +1408,7 @@ fn actAccount(tag: u32) void {
     }
 }
 
-/// A Cloud project's own tab, on its Overview.
+/// A Cloud project's own tab: its dashboard.
 fn openProject(space: usize, k: usize) void {
     // The list may have been read again since Home was drawn.
     if (space >= cloud.spaces.len or k >= cloud.spaces[space].projects.len) return;
@@ -1463,12 +1420,10 @@ fn openProject(space: usize, k: usize) void {
     openProjectTab(p.name, folder, p.address, cloud.spaces[space].name);
 }
 
-/// A project's tab (its tab again when open), on its Overview: `folder` is its folder on
+/// A project's tab (its tab again when open), its dashboard: `folder` is its folder on
 /// this Mac and `live` its Cloud address, either empty.
 fn openProjectTab(name: []const u8, folder: []const u8, live: []const u8, space: []const u8) void {
     if (projectTabOf(folder, live)) |i| return showTab(i);
-    const web = window.addWebView() catch return;
-    web.addUserScript(location_script);
     const pt = gpa.create(ProjectTab) catch return;
     pt.* = .{
         .arena = .init(gpa),
@@ -1491,8 +1446,6 @@ fn openProjectTab(name: []const u8, folder: []const u8, live: []const u8, space:
     }
     tabs.append(gpa, .{
         .name = gpa.dupe(u8, name) catch return,
-        .web = web,
-        .url = if (live.len > 0) adminOf(live) else null,
         .project = pt,
     }) catch return;
     showTab(tabs.items.len - 1);
@@ -1502,7 +1455,7 @@ fn openProjectTab(name: []const u8, folder: []const u8, live: []const u8, space:
 // loads the apps again; on Cloud, Cloud does it, as the dashboard's cards do.
 
 fn openAppSheet(tab: usize, k: usize, which: @TypeOf(open_sheet)) void {
-    const pt = tabs.items[tab].project orelse return;
+    const pt = tabs.items[tab].project;
     if (k >= pt.apps.len) return;
     app_tab = tab;
     app_index = k;
@@ -1519,7 +1472,7 @@ fn openAppSheet(tab: usize, k: usize, which: @TypeOf(open_sheet)) void {
 
 fn sheetApp() ?struct { *ProjectTab, project.App } {
     if (app_tab >= tabs.items.len) return null;
-    const pt = tabs.items[app_tab].project orelse return null;
+    const pt = tabs.items[app_tab].project;
     if (app_index >= pt.apps.len) return null;
     return .{ pt, pt.apps[app_index] };
 }
@@ -1776,10 +1729,10 @@ fn renamedOnCloud(problem: ?[]const u8) void {
         .local => "",
     };
     const name = std.mem.trim(u8, rename_field.value(), " ");
-    for (tabs.items) |*t| if (t.project) |pt| {
-        const linked = cloudProjectOf(pt.live);
+    for (tabs.items) |*t| {
+        const linked = cloudProjectOf(t.project.live);
         if (linked != null and std.mem.eql(u8, linked.?.slug, slug)) retitleTab(t, name);
-    };
+    }
     cloud.refresh();
     closeSheet();
 }
@@ -1819,116 +1772,16 @@ const RenameSite = struct {
             return redrawAll();
         }
         for (tabs.items) |*t| {
-            if (t.project) |pt| {
-                if (!std.mem.eql(u8, pt.folder, self.from)) continue;
-                pt.folder = pt.arena.allocator().dupe(u8, self.to) catch pt.folder;
-                retitleTab(t, self.to);
-            } else if (t.url == null and std.mem.eql(u8, t.name, self.from)) {
-                retitleTab(t, self.to);
-            }
+            const pt = t.project;
+            if (!std.mem.eql(u8, pt.folder, self.from)) continue;
+            pt.folder = pt.arena.allocator().dupe(u8, self.to) catch pt.folder;
+            retitleTab(t, self.to);
         }
         renameRecent(self.from, self.to);
         refreshSites();
         closeSheet();
     }
 };
-
-/// Projects' sidebar folded to a strip, as last left (`support_dir/sidebar`).
-var side_folded = false;
-
-fn sidebarPath(buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}/sidebar", .{support_dir}) catch "";
-}
-
-fn loadSidebar() void {
-    var pb: [1024]u8 = undefined;
-    var buf: [16]u8 = undefined;
-    const text = Io.Dir.cwd().readFile(io, sidebarPath(&pb), &buf) catch "";
-    side_folded = std.mem.eql(u8, std.mem.trim(u8, text, " \n"), "folded");
-}
-
-fn foldSidebar(folded: bool) void {
-    side_folded = folded;
-    var pb: [1024]u8 = undefined;
-    Io.Dir.cwd().writeFile(io, .{
-        .sub_path = sidebarPath(&pb),
-        .data = if (folded) "folded" else "open",
-    }) catch |e| std.debug.print("desktop: keeping the sidebar's state: {t}\n", .{e});
-    if (active) |i| showTab(i);
-}
-
-/// A one-time sign-on address is never shown: the page it leads to is.
-fn shownAddress(address: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, address, "/auth/") != null) return "";
-    return address;
-}
-
-/// A page that moves (a load, a link, the history) says so, for the address bar.
-const location_message = "desktop:location";
-const location_script =
-    \\(() => {
-    \\  const say = () => webkit.messageHandlers.native.postMessage('desktop:location');
-    \\  for (const name of ['pushState', 'replaceState']) {
-    \\    const original = history[name];
-    \\    history[name] = function () { const r = original.apply(this, arguments); say(); return r; };
-    \\  }
-    \\  addEventListener('popstate', say);
-    \\  addEventListener('hashchange', say);
-    \\  say();
-    \\  // A link to another address: Desktop says whether it is the project's (it loads here)
-    \\  // or elsewhere (the person's browser). Same-address links are the page's own.
-    \\  addEventListener('click', (e) => {
-    \\    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    \\    const a = e.target.closest && e.target.closest('a[href]');
-    \\    if (!a || (a.target && a.target !== '_self')) return;
-    \\    const url = new URL(a.href, location.href);
-    \\    if (!/^https?:$/.test(url.protocol) || url.origin === location.origin) return;
-    \\    e.preventDefault();
-    \\    webkit.messageHandlers.native.postMessage('desktop:link ' + url.href);
-    \\  }, true);
-    \\})();
-;
-
-const link_message = "desktop:link ";
-
-/// `host[:port]` of an address.
-fn authorityOf(address: []const u8) []const u8 {
-    const rest = if (std.mem.indexOf(u8, address, "://")) |i| address[i + 3 ..] else address;
-    const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
-    return rest[0..end];
-}
-
-/// Whether `address` is one of the project's own: its site, its admin, a copy of it on
-/// Cloud (`<slug>--<copy>`), or on this Mac its site's address with a name in front
-/// (`admin.localhost:8108`).
-fn projectsOwn(pt: *const ProjectTab, address: []const u8) bool {
-    const there = authorityOf(address);
-    if (there.len == 0) return false;
-    if (pt.live.len > 0) {
-        const live = authorityOf(pt.live);
-        if (std.mem.eql(u8, there, live)) return true;
-        const dot = std.mem.indexOfScalar(u8, live, '.') orelse return false;
-        return std.mem.startsWith(u8, there, live[0..dot]) and
-            std.mem.startsWith(u8, there[dot..], "--") and
-            std.mem.endsWith(u8, there, live[dot..]);
-    }
-    const site = sites.find(pt.folder) orelse return false;
-    const own = authorityOf(site.address);
-    if (std.mem.eql(u8, there, own)) return true;
-    return there.len > own.len and std.mem.endsWith(u8, there, own) and there[there.len - own.len - 1] == '.';
-}
-
-/// A link to another address, clicked in a tab: the project's own load there; any other opens
-/// in the person's browser.
-fn followLink(web: *platform.WebView, url: []const u8) void {
-    var buf: [4096]u8 = undefined;
-    const link = std.fmt.bufPrintSentinel(&buf, "{s}", .{url}, 0) catch return;
-    for (tabs.items) |t| if (t.web == web) {
-        if (t.project) |pt| if (projectsOwn(pt, url)) return web.loadUrl(link);
-        break;
-    };
-    platform.openInBrowser(link);
-}
 
 /// An app's picture's name: its project's folder and its own.
 fn appThumbName(buf: []u8, folder: []const u8, app: []const u8) []const u8 {
@@ -1947,185 +1800,100 @@ fn takeAppThumbs(folder: []const u8, apps: []const project.App) void {
 
 fn projectTabOf(folder: []const u8, live: []const u8) ?usize {
     for (tabs.items, 0..) |t, i| {
-        const pt = t.project orelse continue;
+        const pt = t.project;
         if (folder.len > 0 and std.mem.eql(u8, pt.folder, folder)) return i;
         if (live.len > 0 and pt.live.len > 0 and std.mem.eql(u8, hostOf(pt.live), hostOf(live))) return i;
     }
     return null;
 }
 
-/// A Cloud project's admin address: `<slug>--admin.<domain>/admin`.
-fn adminOf(live: []const u8) ?[]const u8 {
+/// A Cloud project's admin, at its own address: `<scheme>://<slug>--admin.<domain>`.
+fn adminBaseOf(a: std.mem.Allocator, live: []const u8) ?[]const u8 {
     const host = hostOf(live);
     const dot = std.mem.indexOfScalar(u8, host, '.') orelse return null;
     const scheme = if (std.mem.startsWith(u8, live, "http://")) "http" else "https";
-    return std.fmt.allocPrint(gpa, "{s}://{s}--admin{s}/admin", .{ scheme, host[0..dot], host[dot..] }) catch null;
+    return std.fmt.allocPrint(a, "{s}://{s}--admin{s}", .{ scheme, host[0..dot], host[dot..] }) catch null;
 }
 
-/// A Cloud project's admin, its tab opened on it: kept for the places that name a project
-/// by its address alone (a project just made).
-fn openProjectAdmin(name: []const u8, address: []const u8) void {
-    openProjectTab(name, "", address, "");
-    if (active) |i| goTo(i, .admin);
-}
+// Every page of a site opens in the person's browser, signed in where Desktop can sign it in.
 
-/// The page where the folder's sent work is reviewed, in the project's tab, signed in.
-fn openReview(name: []const u8, address: []const u8) void {
-    const review = syncing.reviewOf(name) orelse return;
-    openProjectTab(name, name, address, spaceOf(address));
-    const i = active orelse return;
-    adminAt(i, pathOf(review), review);
-}
-
-/// The tab `i` on `page`: Overview drawn here, the rest loaded in its web view.
-fn goTo(i: usize, page: project.Page) void {
-    const t = tabs.items[i];
-    const pt = t.project orelse return;
-    pt.page = page;
-    switch (page) {
-        .overview => {},
-        .admin => adminAt(i, "/admin", null),
-        .site => sitePageAt(i, siteOf(pt)),
-        .app => |k| if (k < pt.apps.len) sitePageAt(i, pt.apps[k].address),
-    }
-    showTab(i);
-}
-
-fn siteOf(pt: *const ProjectTab) []const u8 {
-    if (pt.live.len > 0) return pt.live;
-    const s = sites.find(pt.folder) orelse return "";
-    return s.address;
-}
-
-/// A page asks for a new window: a project's admin (a deploy's "Open admin", signed in once)
-/// opens in that project's tab, as its Admin does; anything else goes to the browser.
-fn onNewWindow(_: ?*anyopaque, _: *platform.WebView, url: []const u8) bool {
-    const host = hostOnly(url);
-    if (host.len == 0) return false;
-    if (openInProjectTab(url, host)) return true;
-    // A deploy links its folder before its page's last seconds, while Desktop still waits
-    // for the command to finish: the site list read again knows the project's admin.
-    refreshSites();
-    return openInProjectTab(url, host);
-}
-
-/// The project whose admin `host` is, opened in its tab: an admin page signed in afresh (a
-/// page's own sign-on link is for one use and may be spent or stale by now); anything else
-/// on the admin's host (its "View site", `/`) as it is, which takes it on to the site with
-/// the person signed in there.
-fn openInProjectTab(url: []const u8, host: []const u8) bool {
-    const rest = url[std.mem.indexOf(u8, url, host).? + host.len ..];
-    const admin_page = std.mem.startsWith(u8, rest, "/admin") or std.mem.startsWith(u8, rest, "/auth/");
-    for (tabs.items, 0..) |t, i| {
-        const pt = t.project orelse continue;
-        const cloud_admin = if (t.url) |admin| std.mem.eql(u8, hostOnly(admin), host) else false;
-        if (!cloud_admin and !isLocalAdmin(pt, host)) continue;
-        if (!admin_page) {
-            pt.page = .site;
-            showTab(i);
-            loadIn(t, url);
-            redrawAll();
-            return true;
-        }
-        if (cloud_admin) {
-            pt.signed = false;
-            adminAt(i, "/admin", null);
-            redrawAll();
-            return true;
-        }
-        if (!isLocalAdmin(pt, host)) continue;
-        pt.page = .admin;
-        showTab(i);
-        const job = gpa.create(SignIn) catch return true;
-        job.* = .{
-            .name = t.name,
-            .web = t.web,
-        };
-        platform.spawn(SignIn.run, .{job}) catch return true;
-        redrawAll();
-        return true;
-    }
-    return false;
-}
-
-/// The host and port of an address, without its path or query.
-fn hostOnly(url: []const u8) []const u8 {
-    const rest = if (std.mem.indexOf(u8, url, "://")) |at| url[at + 3 ..] else return "";
-    return rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
-}
-
-/// Whether `host` is the admin of the tab's site on this Mac (`admin.localhost:<port>`).
-fn isLocalAdmin(pt: *const ProjectTab, host: []const u8) bool {
-    if (pt.folder.len == 0) return false;
-    const s = sites.find(pt.folder) orelse return false;
-    const own = hostOnly(s.address);
-    const port = own[(std.mem.lastIndexOfScalar(u8, own, ':') orelse return false)..];
-    return std.mem.startsWith(u8, host, "admin.localhost") and std.mem.eql(u8, host["admin.localhost".len..], port);
-}
-
-fn loadIn(t: Tab, address: []const u8) void {
-    if (address.len == 0) return;
-    t.web.loadUrl(frame_arena.allocator().dupeSentinel(u8, address, 0) catch return);
-}
-
-/// A page of the project's site in its tab, through a sign-in that lands there: Publr then
-/// shows its toolbar, the way to the admin and back. A page on a host other than the site's
-/// own is loaded as it is.
-fn sitePageAt(i: usize, address: []const u8) void {
-    const t = tabs.items[i];
-    const pt = t.project orelse return;
-    const own = if (pt.live.len > 0) pt.live else if (sites.find(pt.folder)) |s| s.address else "";
-    if (address.len == 0 or own.len == 0 or !std.mem.eql(u8, hostOnly(address), hostOnly(own))) return loadIn(t, address);
-    const rest = address[std.mem.indexOf(u8, address, "://").? + 3 ..];
-    const path = if (std.mem.indexOfScalar(u8, rest, '/')) |at| rest[at..] else "/";
-    if (pt.live.len == 0) {
-        if (stoppedHere(pt.folder)) return showStopped(t.web);
-        const job = gpa.create(SignIn) catch return;
-        job.* = .{
-            .name = t.name,
-            .web = t.web,
-            .path = gpa.dupe(u8, path) catch return gpa.destroy(job),
-            .owns_path = true,
-        };
-        platform.spawn(SignIn.run, .{job}) catch return;
+/// `path` of a project (`/admin`, a review's page) in the browser, signed in: a site on this
+/// Mac (`folder`, its name) through the command's one-time link, a project on Cloud (`live`,
+/// its address; Cloud's when it has both) through Cloud's sign-on landing on `path`. Signed
+/// out of Cloud, the page itself, where the admin's own sign-in asks.
+fn openInBrowserAt(folder: []const u8, live: []const u8, path: []const u8) void {
+    if (live.len == 0) {
+        if (folder.len > 0) openLocalInBrowser(folder, path);
         return;
     }
-    // Cloud: a one-time sign-on each time, landing on the page.
-    if (cloud.token == null) return loadIn(t, address);
+    if (cloud.token == null) {
+        const a = frame_arena.allocator();
+        const base = if (std.mem.startsWith(u8, path, "/admin")) adminBaseOf(a, live) orelse return else std.mem.trimEnd(u8, live, "/");
+        return platform.openInBrowser(std.fmt.allocPrintSentinel(a, "{s}{s}", .{ base, path }, 0) catch return);
+    }
     if (sign_on_return) |old| gpa.free(old);
     sign_on_return = gpa.dupe(u8, path) catch null;
-    cloud.signOnTo(syncing.slugOf(pt.live), signedOn);
+    cloud.signOnTo(syncing.slugOf(live), browserSignedOn);
 }
 
-/// The project's admin in its tab at `path`: Cloud's signed in through a one-time sign-on
-/// the first time (then `direct`, or the admin's own address); a local one through `p`.
-fn adminAt(i: usize, path: []const u8, direct: ?[]const u8) void {
-    const t = tabs.items[i];
-    const pt = t.project orelse return;
-    pt.page = .admin;
-    showTab(i);
-    if (pt.live.len == 0) {
-        if (stoppedHere(pt.folder)) return showStopped(t.web);
-        const job = gpa.create(SignIn) catch return;
-        job.* = .{
-            .name = t.name,
-            .web = t.web,
-            .path = path,
-        };
-        platform.spawn(SignIn.run, .{job}) catch return;
+/// A Cloud project's page in the browser, signed in there by the one-time sign-on.
+fn browserSignedOn(signed: @import("cloud.zig").SignedOn) void {
+    if (signed.problem) |pr| {
+        std.debug.print("desktop: signing in to {s} for the browser: {s}\n", .{ signed.slug, pr });
         return;
     }
-    const admin = t.url orelse return;
-    // Signed out of Cloud: the admin's own sign-in.
-    if (cloud.token == null) return loadIn(t, admin);
-    if (pt.signed) {
-        const at = std.mem.indexOf(u8, admin, "/admin") orelse admin.len;
-        const url = direct orelse std.fmt.allocPrint(frame_arena.allocator(), "{s}{s}", .{ admin[0..at], path }) catch return;
-        return loadIn(t, url);
+    platform.openInBrowser(withReturn(signed.url));
+}
+
+/// A site on this Mac at `path` in the browser, through the command's one-time link made off
+/// the main thread: its server starts first when it is stopped.
+fn openLocalInBrowser(name: []const u8, path: []const u8) void {
+    const job = gpa.create(BrowserLink) catch return;
+    job.* = .{
+        .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
+        .path = gpa.dupe(u8, path) catch "",
+    };
+    platform.spawn(BrowserLink.run, .{job}) catch job.free();
+}
+
+const BrowserLink = struct {
+    name: []const u8,
+    path: []const u8,
+
+    fn run(self: *BrowserLink) void {
+        sites.openInBrowser(self.name, if (self.path.len > 0) self.path else "/admin");
+        platform.runOnMain(self, done);
     }
-    pt.signed = true;
-    if (!std.mem.eql(u8, path, "/admin")) sign_on_return = gpa.dupe(u8, path) catch null;
-    cloud.signOnTo(syncing.slugOf(pt.live), signedOn);
+
+    /// The site may have started: its card and dashboard say so.
+    fn done(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *BrowserLink = @ptrCast(@alignCast(ctx));
+        self.free();
+        refreshSites();
+        redrawAll();
+    }
+
+    fn free(self: *BrowserLink) void {
+        gpa.free(self.name);
+        gpa.free(self.path);
+        gpa.destroy(self);
+    }
+};
+
+/// A project's site, its home page, in the browser: the live one on Cloud; on this Mac its
+/// own address, or the command's link when its server is stopped (which starts it).
+fn viewSite(folder: []const u8, live: []const u8) void {
+    var buf: [2048]u8 = undefined;
+    if (live.len > 0) return platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{live}, 0) catch return);
+    const s = sites.find(folder) orelse return;
+    if (!s.running) return openLocalInBrowser(folder, "/");
+    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.address}, 0) catch return);
+}
+
+/// The review of the folder's sent work, on Cloud, in the browser, signed in.
+fn openReview(name: []const u8, live: []const u8) void {
+    const review = syncing.reviewOf(name) orelse return;
+    openInBrowserAt("", live, pathOf(review));
 }
 
 fn spaceOf(live: []const u8) []const u8 {
@@ -2142,22 +1910,7 @@ fn pathOf(url: []const u8) []const u8 {
     return url[slash..];
 }
 
-/// The project's tab, signed in: its sign-on address, or its admin when Cloud gave none
-/// (which asks for the dashboard's sign-in).
-fn signedOn(signed: @import("cloud.zig").SignedOn) void {
-    for (tabs.items) |t| {
-        const url = t.url orelse continue;
-        const host = hostOf(url);
-        const at = std.mem.indexOf(u8, host, "--admin") orelse continue;
-        if (!std.mem.eql(u8, host[0..at], signed.slug)) continue;
-        if (signed.problem) |pr| std.debug.print("desktop: signing in to {s}: {s}\n", .{ signed.slug, pr });
-        const admin = frame_arena.allocator().dupeSentinel(u8, url, 0) catch return;
-        t.web.loadUrl(if (signed.problem == null) withReturn(signed.url) else admin);
-        return;
-    }
-}
-
-/// Where the next sign-on lands instead of the admin's home (`openReview`).
+/// Where the next sign-on lands instead of the admin's home.
 var sign_on_return: ?[]u8 = null;
 
 /// `url` (a sign-on address) landing on `sign_on_return`, which it uses up.
@@ -2187,16 +1940,15 @@ fn setView(v: home.View) void {
     refreshSites();
 }
 
-/// A folder on Home opened: a linked one is its Cloud project, opened in Cloud's admin
-/// (this Mac keeps the folder in sync); any other its own admin.
+/// A folder on Home opened: its dashboard, the Cloud project's when it is linked to one (this
+/// Mac keeps the folder in sync).
 fn openLocal(name: []const u8) void {
     const s = sites.find(name) orelse return;
     openProjectTab(shownName(s), name, s.live, spaceOf(s.live));
 }
 
-// Sites on servers: self-hosted sites, opened by address (`servers.zig`). A card under Self
-// hosted, a tab of its own holding its admin, signed in through a one-time link the site
-// makes for this computer's device.
+// Sites on servers: self-hosted sites, added by address (`servers.zig`). A card under Self
+// hosted; its admin and its site open in the browser, which keeps its own sign-in there.
 
 /// The thumbnail's name of a site on a server: "server-<host>".
 fn serverThumbName(buf: []u8, address: []const u8) []const u8 {
@@ -2240,8 +1992,8 @@ fn addServers(a: std.mem.Allocator) void {
 fn serverMenu() []const home.MenuItem {
     const list = [_]home.MenuItem{
         .{
-            .title = translated("Open"),
-            .tag = Action.open,
+            .title = translated("Open admin"),
+            .tag = Action.open_admin,
         },
         .{
             .title = translated("View site"),
@@ -2268,55 +2020,23 @@ fn actServer(i: usize, tag: u32) void {
     const address = servers.list.items[i];
     var buf: [1024]u8 = undefined;
     switch (tag) {
-        Action.open => openServer(i),
+        Action.open_admin => openServerAdmin(address),
         Action.view_site => platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{address}, 0) catch return),
         Action.copy_address => platform.setClipboardText(address),
-        Action.sign_out_server => {
-            for (tabs.items, 0..) |t, k| if (t.server and servers_module.sameSite(t.url.?, address)) {
-                closeTab(k);
-                break;
-            };
-            servers.remove(address);
-        },
+        Action.sign_out_server => servers.remove(address),
         else => {},
     }
     redrawAll();
 }
 
-/// The site's tab (its tab again when open): its admin, signed in when the site makes a
-/// link for this computer, else its own login.
-fn openServer(i: usize) void {
-    if (i >= servers.list.items.len) return;
-    openServerAddress(servers.list.items[i]);
-}
-
-fn openServerAddress(address: []const u8) void {
-    for (tabs.items, 0..) |t, k| if (t.server and servers_module.sameSite(t.url.?, address)) return showTab(k);
-    const web = window.addWebView() catch return;
-    web.addUserScript(location_script);
-    tabs.append(gpa, .{
-        .name = gpa.dupe(u8, servers_module.hostOf(address)) catch return,
-        .web = web,
-        .url = gpa.dupe(u8, address) catch return,
-        .server = true,
-    }) catch return;
-    showTab(tabs.items.len - 1);
-    servers.link(address, serverLinked);
-}
-
-/// The site's link came back: its tab loads it, or the admin's own login when there is none.
-fn serverLinked(address: []const u8, url: ?[]const u8) void {
-    if (servers.no_browser) std.debug.print("desktop: {s} opens {s}\n", .{ address, if (url != null) "signed in" else "its login" });
-    for (tabs.items) |t| if (t.server and servers_module.sameSite(t.url.?, address)) {
-        const a = frame_arena.allocator();
-        const target = url orelse std.fmt.allocPrint(a, "{s}/admin", .{std.mem.trimEnd(u8, address, "/")}) catch return;
-        t.web.loadUrl(a.dupeSentinel(u8, target, 0) catch return);
-        return;
-    };
+/// The site's admin in the browser, at its own address: the browser keeps its own sign-in
+/// there (the site's login, or whatever stands in front of it).
+fn openServerAdmin(address: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}/admin", .{std.mem.trimEnd(u8, address, "/")}, 0) catch return);
 }
 
 fn openAddServer() void {
-    leaveWebPage();
     open_sheet = .add_server;
     if (servers.adding == null) {
         server_field.set("");
@@ -2343,7 +2063,7 @@ fn addServerState(fields: *[2]sheet.Field) sheet.State {
     };
     return .{
         .title = translated("Add self-hosted site"),
-        .description = translated("A Publr you run on your own server. Desktop opens its admin, signed in; it never changes or updates the site."),
+        .description = translated("A Publr you run on your own server. Desktop lists it and opens its pages in your browser; it never changes or updates the site."),
         .fields = fields[0..1],
         .primary = translated("Add site"),
         .primary_enabled = typed.len > 0 and servers.adding == null,
@@ -2358,79 +2078,48 @@ fn serversChanged() void {
     redrawAll();
 }
 
-/// Signed in to a site on a server: the sheet closes and its tab opens.
+/// A site on a server added: the sheet closes, its card shows under Self hosted, and its
+/// admin opens in the browser.
 fn serverAdded(address: []const u8) void {
     if (open_sheet == .add_server) closeSheet();
     var nb: [256]u8 = undefined;
     thumbs.take(serverThumbName(&nb, address), address);
     view = .servers;
-    platform.activate();
-    openServerAddress(address);
+    if (servers.no_browser) std.debug.print("desktop: {s} added\n", .{address}) else openServerAdmin(address);
 }
 
-/// A site on this Mac in the browser: a linked folder's live site; any other's own. A stopped
-/// site opens in its tab instead, where the person starts it.
+/// A site on this Mac in the browser: a linked folder's live site; any other's own.
 fn viewInBrowser(name: []const u8) void {
     const s = sites.find(name) orelse return;
     rememberRecent(name);
-    var buf: [512]u8 = undefined;
-    if (s.live.len > 0) return platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.live}, 0) catch return);
-    if (!s.running) return openSite(name);
-    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.address}, 0) catch return);
+    viewSite(name, s.live);
 }
 
 fn act(name: []const u8, tag: u32) void {
     const s = sites.find(name) orelse return;
     switch (tag) {
         Action.open => openLocal(name),
+        Action.open_admin => openInBrowserAt(name, s.live, "/admin"),
         Action.send_changes => syncing.send(name),
         Action.open_review => openReview(name, s.live),
-        Action.preview_changes => openSite(name),
-        Action.view_site => {
-            var buf: [256]u8 = undefined;
-            platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.address}, 0) catch return);
-        },
+        Action.view_site, Action.view_live_local => viewInBrowser(name),
         Action.finder => showInFinder(name),
         Action.copy_path => copyPath(name),
         Action.deploy => return deploy(name),
-        Action.view_live_local => {
-            var buf: [512]u8 = undefined;
-            platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.live}, 0) catch return);
-        },
         Action.stop => sites.stop(name),
         Action.start => sites.start(name),
         Action.upgrade => return openUpgrade(name),
         Action.rename => return renameLocal(name),
         Action.download_media => syncing.downloadMedia(name),
-        Action.trash => {
-            for (tabs.items, 0..) |t, i| if (t.url == null and t.project == null and std.mem.eql(u8, t.name, name)) {
-                closeTab(i);
-                break;
-            };
-            sites.remove(name);
-        },
+        Action.trash => sites.remove(name),
         else => {},
     }
     refreshSites();
 }
 
-/// The page sent a message (only the timing mode's pages do).
+/// A page sent a message: only the thumbnails' do.
 fn onMessage(_: ?*anyopaque, web: *platform.WebView, text: []const u8) void {
-    if (thumbs.onMessage(web, text)) return;
-    // The page moved: the address bar says where it is now.
-    if (std.mem.eql(u8, text, location_message)) return redrawAll();
-    if (std.mem.startsWith(u8, text, link_message)) return followLink(web, text[link_message.len..]);
-    if (std.mem.eql(u8, text, start_message)) return startFrom(web);
-    if (timing_site == null) return;
-    std.debug.print("page {s}\n", .{text});
-    // The sign-in link lands on /admin first; then each page in turn.
-    if (timing_step == timing_pages.len) return platform.quit();
-    var buf: [512]u8 = undefined;
-    const site = sites.find(timing_site.?) orelse return;
-    const host = if (std.mem.indexOf(u8, site.address, "://")) |i| site.address[i + 3 ..] else site.address;
-    const url = std.fmt.bufPrintSentinel(&buf, "http://admin.{s}{s}", .{ host, timing_pages[timing_step] }, 0) catch return;
-    timing_step += 1;
-    web.loadUrl(url);
+    _ = thumbs.onMessage(web, text);
 }
 
 // Drawing.
@@ -2453,13 +2142,12 @@ fn draw() void {
     const w: u32 = @intFromFloat(@round(size.w * scale));
     const h: u32 = @intFromFloat(@round(size.h * scale));
     if (w == 0 or h == 0) return;
-    const t0 = std.Io.Timestamp.now(io, .awake);
     // Home clears the frame's memory as it lists its cards; a tab's page clears it here.
     if (active != null) _ = frame_arena.reset(.retain_capacity);
     u.begin();
     var titles: [64][]const u8 = undefined;
     if (active == null) home.draw(u, homeState(), theme) catch |e| return std.debug.print("desktop: home: {}\n", .{e});
-    if (active) |i| if (tabs.items[i].project != null) project.draw(u, projectPage(i), theme) catch |e| return std.debug.print("desktop: project: {}\n", .{e});
+    if (active) |i| project.draw(u, projectPage(i), theme) catch |e| return std.debug.print("desktop: project: {}\n", .{e});
     bar.draw(u, barState(&titles), theme) catch |e| return std.debug.print("desktop: bar: {}\n", .{e});
     if (active == null and view == .settings) settings.draw(u, settingsState(), theme) catch |e| return std.debug.print("desktop: settings: {}\n", .{e});
     if (open_sheet == .welcome) {
@@ -2474,33 +2162,6 @@ fn draw() void {
     const again = u.draw(frame.view, w, h, @floatCast(scale), theme.bg) catch |e| return std.debug.print("desktop: draw: {}\n", .{e});
     surface.present(frame);
     dirty = again;
-    if (timing_site != null) std.debug.print("  draw: {d} us\n", .{@divTrunc(t0.untilNow(io, .awake).nanoseconds, 1000)});
-}
-
-/// Draws Home with the hover on each card in turn, as moving the mouse over them does.
-fn timeHome() void {
-    showHome();
-    redrawAll();
-    draw();
-    const n = @max(sites.list.items.len, 1);
-    var total: i64 = 0;
-    var worst: i64 = 0;
-    for (0..n) |i| {
-        const next: Hover = .{
-            .home = .{
-                .item = i,
-            },
-        };
-        markHover(hover, next);
-        hover = next;
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        draw();
-        const ms: i64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
-        total += ms;
-        worst = @max(worst, ms);
-    }
-    hover = .none;
-    std.debug.print("home: {d} hover moves, {d} ms each on average, {d} ms at worst\n", .{ n, @divTrunc(total, @as(i64, @intCast(n))), worst });
 }
 
 // New site.
@@ -2525,7 +2186,6 @@ fn targetSpace() usize {
 }
 
 fn openNewSite() void {
-    leaveWebPage();
     open_sheet = .new_project;
     // On the Cloud filters it starts on Cloud; anywhere else on this Mac.
     const on_cloud = view == .cloud or view == .space;
@@ -2924,7 +2584,6 @@ fn sheetState(fields: *[2]sheet.Field) sheet.State {
     if (open_sheet == .remove_app) return removeAppState();
     if (open_sheet == .rename) return renameState(fields);
     if (open_sheet == .deploy) return deployState(fields);
-    if (open_sheet == .deployed) return deployedState();
     if (open_sheet == .upgrade) return upgradeState();
     if (open_sheet == .add_server) return addServerState(fields);
     var state = if (new_where == .cloud and cloudOffered()) projectState(fields) else localState(fields);
@@ -3004,7 +2663,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
         },
         .mouse_down => |m| switch (sheet.hit(sheetState(&fields), u, m.x, m.y)) {
             .primary => primaryAction(),
-            .cancel => if (deploy_job == null) closeSheet(),
+            .cancel => closeSheet(),
             .link => platform.openInBrowser(accounts_docs),
             .field => |i| if (open_sheet == .new_project or open_sheet == .edit_app) {
                 sheet_focus = i;
@@ -3023,7 +2682,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
         },
         .text_command => |c| switch (c) {
             .enter => primaryAction(),
-            .escape => if (sheet_busy == null and deploy_job == null) closeSheet(),
+            .escape => if (sheet_busy == null) closeSheet(),
             .tab, .backtab => if (open_sheet == .new_project or open_sheet == .edit_app) {
                 sheet_focus = 1 - sheet_focus;
                 redrawAll();
@@ -3045,9 +2704,9 @@ fn sheetField() *ui.TextField {
     return &name_field;
 }
 
-/// The sheet takes typing (the deployed and welcome sheets have no field).
+/// The sheet takes typing (the welcome sheet has no field).
 fn sheetTypes() bool {
-    return open_sheet != .deployed and open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and sheet_busy == null and deploy_job == null and !(open_sheet == .add_server and servers.adding != null);
+    return open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and sheet_busy == null and !(open_sheet == .add_server and servers.adding != null);
 }
 
 fn fieldChanged() void {
@@ -3081,11 +2740,6 @@ fn primaryAction() void {
         .deploy => startDeploy(),
         .upgrade => startUpgrade(),
         .add_server => servers.add(server_field.value()),
-        .deployed => {
-            var buf: [512]u8 = undefined;
-            platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{deployed_address}, 0) catch return);
-            closeSheet();
-        },
     }
 }
 
@@ -3112,15 +2766,8 @@ var standings_checked_ms: i64 = 0;
 var standings_running = false;
 const standings_every_ms: i64 = 60 * 60 * 1000;
 
-/// A sheet opens where it was asked for, over Home or a project's page, which Desktop draws
-/// itself; a tab showing a web page (an admin, a site) would cover it, so it goes to Home.
-fn leaveWebPage() void {
-    if (active) |i| if (i < tabs.items.len and webShown(tabs.items[i])) showHome();
-}
-
 fn openUpgrade(name: []const u8) void {
     if (open_sheet == .upgrade and sheet_busy != null) return;
-    leaveWebPage();
     if (upgrade_site.len > 0) gpa.free(upgrade_site);
     upgrade_site = gpa.dupe(u8, name) catch return;
     if (upgrade_said.len > 0) gpa.free(upgrade_said);
@@ -3427,7 +3074,6 @@ fn deploy(name: []const u8) void {
         return;
     }
     if (cloud.spaces.len == 0) cloud.refresh();
-    leaveWebPage();
     // Owned: the list's names go when it is read again (after a deploy, say).
     const chosen = gpa.dupe(u8, sites.find(name).?.name) catch return;
     if (deploy_site.len > 0) gpa.free(deploy_site);
@@ -3483,7 +3129,7 @@ fn deployState(fields: *[2]sheet.Field) sheet.State {
         .fields = fields[0..1],
         .primary = translated("Share"),
         .primary_enabled = valid,
-        .busy = if (deploy_job != null) deployBusyText() else sheet_busy,
+        .busy = sheet_busy,
         .hover = sheet_hover,
         .window_width = @floatCast(size.w),
         .window_height = @floatCast(size.h),
@@ -3503,7 +3149,11 @@ fn deployAddressValid(typed: []const u8) bool {
 }
 
 fn startDeploy() void {
-    if (sheet_busy != null or deploy_job != null or !deployAddressValid(address_field.value())) return;
+    if (sheet_busy != null or !deployAddressValid(address_field.value())) return;
+    if (deploy_job != null) {
+        sheet_error = translated("Another site is going up now. Try again once it is live.");
+        return redrawAll();
+    }
     const token = cloud.token orelse return;
     if (cloud.spaces.len == 0) return;
     const job = gpa.create(deploying.Job) catch return;
@@ -3518,10 +3168,9 @@ fn startDeploy() void {
         .space = "",
         .name = "",
         .slug = "",
-        .progress = &deploy_progress,
         .arena = .init(gpa),
+        .told = moveTold,
         .done = deployFinished,
-        .shown = deployPageShown,
     };
     const a = job.arena.allocator();
     // `publr deploy` in the site's folder: the command Desktop carries.
@@ -3535,51 +3184,36 @@ fn startDeploy() void {
     const typed = address_field.value();
     const base_slug = if (typed.len > 0) typed else slugify(&made, deploy_site);
     job.slug = std.fmt.allocPrint(a, "{s}-{s}", .{ base_slug, &new_suffix }) catch return;
-    deploy_progress = .{};
+    job.start() catch return;
     deploy_job = job;
-    sheet_error = null;
-    sheet_error_listing = false;
-    sheet_busy = translated("Packing the site…");
-    window.setTextInput(false);
-    job.start() catch {
-        deploy_job = null;
-        sheet_busy = null;
-    };
+    // The address is chosen: the steps show on the site's dashboard.
+    closeSheet();
+    openLocal(job.name);
+    moveTold(job.name, .{
+        .direction = .up,
+        .phase = .packing,
+    });
+}
+
+/// A move's step from the command: its project's dashboard draws it. A deploy names its
+/// project by its folder's name, a clone by its address.
+fn moveTold(key: []const u8, state: moving.State) void {
+    if (auto_deploy and state.direction == .up) std.debug.print("desktop: deploy {t}\n", .{state.phase});
+    const i = if (state.direction == .up) projectTabOf(key, "") else projectTabOf("", key);
+    tabs.items[i orelse return].project.move = state;
     redrawAll();
 }
 
-/// What the sheet says while the deploy runs.
-fn deployBusyText() []const u8 {
-    const a = frame_arena.allocator();
-    return switch (deploy_progress.get()) {
-        .packing => translated("Packing the site…"),
-        .uploading => uploading: {
-            var sent: [32]u8 = undefined;
-            var total: [32]u8 = undefined;
-            break :uploading filled(a, translated("Uploading… {sent} of {total} MB"), .{
-                .sent = std.fmt.bufPrint(&sent, "{d:.1}", .{@as(f64, @floatFromInt(deploy_progress.sent.load(.acquire))) / 1e6}) catch "",
-                .total = std.fmt.bufPrint(&total, "{d:.1}", .{@as(f64, @floatFromInt(deploy_progress.total.load(.acquire))) / 1e6}) catch "",
-            }) catch translated("Uploading…");
-        },
-        .starting => translated("Starting it on Publr Cloud…"),
-        .done, .failed => "",
+/// A move ended: its dashboard says Done, or why it stopped (`problem`, kept in the tab's
+/// memory).
+fn moveEnded(key: []const u8, direction: moving.Direction, problem: ?[]const u8) void {
+    const i = if (direction == .up) projectTabOf(key, "") else projectTabOf("", key);
+    const pt = tabs.items[i orelse return redrawAll()].project;
+    pt.move = .{
+        .direction = direction,
+        .phase = if (problem == null) .ready else .failed,
+        .problem = if (problem) |pr| pt.arena.allocator().dupe(u8, pr) catch "" else "",
     };
-}
-
-/// The deploy's progress page, named by the command: the sheet closes and the site's own tab
-/// shows the page, as Clone to this Mac does.
-fn deployPageShown(job: *deploying.Job) void {
-    if (open_sheet == .deploy) closeSheet();
-    sheet_busy = null;
-    openLocal(job.name);
-    for (tabs.items, 0..) |t, i| {
-        const pt = t.project orelse continue;
-        if (!std.mem.eql(u8, pt.folder, job.name)) continue;
-        pt.page = .admin;
-        showTab(i);
-        loadIn(t, job.page);
-        break;
-    }
     redrawAll();
 }
 
@@ -3589,49 +3223,12 @@ fn deployFinished(job: *deploying.Job) void {
         gpa.destroy(job);
         deploy_job = null;
     }
-    sheet_busy = null;
     if (auto_deploy) std.debug.print("desktop: deploy finished: {s}{s}\n", .{ job.problem orelse "live at ", if (job.problem == null) job.address else "" });
-    // Its page showed how it ended: the card becomes the linked project, nothing more to say.
-    if (job.page.len > 0) {
-        refreshSites();
-        cloud.refresh();
-        if (job.problem == null) {
-            if (sites.find(job.name)) |s| thumbs.take(s.name, s.address);
-        }
-        return redrawAll();
-    }
-    if (job.problem) |pr| {
-        sheet_error = pr;
-        window.setTextInput(true);
-        return redrawAll();
-    }
-    if (deployed_address.len > 0) gpa.free(deployed_address);
-    deployed_address = gpa.dupe(u8, job.address) catch "";
-    open_sheet = .deployed;
+    // Linked now: the card and the dashboard become the Cloud project's.
     refreshSites();
     cloud.refresh();
-    if (sites.find(job.name)) |s| thumbs.take(s.name, s.address);
-    redrawAll();
-}
-
-fn deployedState() sheet.State {
-    const size = window.size();
-    const a = frame_arena.allocator();
-    return .{
-        .title = filled(a, translated("{name} is live"), .{
-            .name = deploy_site,
-        }) catch translated("Live"),
-        .description = filled(a, translated("At {address}. This Mac keeps the site as its working copy; a domain of your own can be connected in the dashboard."), .{
-            .address = deployed_address,
-        }) catch "",
-        .fields = &.{},
-        .primary = translated("View live site"),
-        .primary_enabled = true,
-        .secondary = translated("Close"),
-        .hover = sheet_hover,
-        .window_width = @floatCast(size.w),
-        .window_height = @floatCast(size.h),
-    };
+    if (job.problem == null) if (sites.find(job.name)) |s| thumbs.take(s.name, s.address);
+    moveEnded(job.name, .up, job.problem);
 }
 
 fn createSite() void {
@@ -3719,7 +3316,8 @@ fn projectMade(made: @import("cloud.zig").Made) void {
     }
     closeSheet();
     cloud.refresh();
-    openProjectAdmin(made.name, made.address);
+    openProjectTab(made.name, "", made.address, "");
+    openInBrowserAt("", made.address, "/admin");
 }
 
 /// `p new` makes the site with the starter page and starts it: off the main thread.
@@ -3749,6 +3347,7 @@ const NewSite = struct {
         refreshSites();
         view = .local;
         openLocal(self.name);
+        openInBrowserAt(self.name, "", "/admin");
         if (sites.find(self.name)) |s| thumbs.take(s.name, s.address);
     }
 };
@@ -3756,7 +3355,6 @@ const NewSite = struct {
 // Tabs.
 
 fn showHome() void {
-    if (active) |i| if (i < tabs.items.len) tabs.items[i].web.setVisible(false);
     active = null;
     refreshSites();
     checkStandings(false);
@@ -3765,30 +3363,18 @@ fn showHome() void {
     redrawAll();
 }
 
+/// The tab `i`, its dashboard drawn over the whole window as Home is.
 fn showTab(i: usize) void {
     if (i >= tabs.items.len) return;
     menu = null;
-    for (tabs.items, 0..) |t, k| t.web.setVisible(k == i and webShown(t));
     active = i;
-    const t = tabs.items[i];
-    // A project's Overview is drawn here, over the whole window; its other pages sit under
-    // the strip.
-    if (t.project) |pt| {
-        // A project's Overview and sidebar are drawn here; its other pages lie beside them.
-        if (pt.page == .overview) window.setBarHeight(window.size().h + 10_000) else window.setWebArea(project.sidebarWidth(side_folded), bar.height + project.address_bar_height);
-    } else window.setBarHeight(bar.height);
     redrawAll();
 }
 
-fn webShown(t: Tab) bool {
-    const pt = t.project orelse return true;
-    return pt.page != .overview;
-}
-
-/// The project tab `i` as its page draws it.
+/// The project tab `i` as its dashboard draws it.
 fn projectPage(i: usize) project.State {
     const t = tabs.items[i];
-    const pt = t.project.?;
+    const pt = t.project;
     const size = window.size();
     const local = if (pt.folder.len > 0) sites.find(pt.folder) else null;
     const kind: home.Kind = if (local != null and pt.live.len > 0) .both else if (local != null) .local else .cloud;
@@ -3822,11 +3408,11 @@ fn projectPage(i: usize) project.State {
         .height = @floatCast(size.h),
         .name = t.name,
         .kind = kind,
-        .status = if (pt.note.len > 0) pt.note else switch (kind) {
+        .status = switch (kind) {
             .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}),
             .local => if (local.?.running) translated("Running on this Mac") else translated("Stopped"),
             .cloud => translated("Live on Cloud"),
-            // A site on a server has a tab of its own, never a project's.
+            // A site on a server has no dashboard.
             .server => unreachable,
         },
         .running = if (kind == .local) local.?.running else state != .failed,
@@ -3853,20 +3439,14 @@ fn projectPage(i: usize) project.State {
         .own_build = if (local) |s| shortBuild(a, s.own_build) else "",
         .shared_build = if (local) |s| shortBuild(a, s.shared_build) else "",
         .advanced = pt.advanced,
-        .cloning = pt.cloning,
+        .move = pt.move,
         .apps_loading = pt.apps_loading,
         .app_thumbs = app_thumbs,
         .space = if (pt.space.len > 0) pt.space else spaceOf(pt.live),
         .apps = pt.apps,
         .menu_open = pt.menu_open,
         .copied = pt.copied,
-        .location = shownAddress(t.web.address()),
-        .own_page = t.web.address().len == 0 or projectsOwn(pt, t.web.address()),
-        .can_back = t.web.canGoBack(),
-        .can_forward = t.web.canGoForward(),
-        .folded = side_folded,
         .scroll = pt.scroll,
-        .page = pt.page,
         .hover = switch (hover) {
             .project => |h| h,
             else => .none,
@@ -3874,42 +3454,43 @@ fn projectPage(i: usize) project.State {
     };
 }
 
-fn clickProject(i: usize, target: project.Target, mods: platform.event.Mods) void {
-    const t = tabs.items[i];
-    const pt = t.project orelse return;
+fn clickProject(i: usize, target: project.Target) void {
+    const pt = tabs.items[i].project;
     const was_open = pt.menu_open;
     pt.menu_open = false;
     pt.copied = false;
+    // Done said, its buttons pressed: the callout's place is the callout's again.
+    const done = if (pt.move) |m| m.phase == .ready else false;
     switch (target) {
         .none, .outside => {},
         .more => pt.menu_open = !was_open,
         .clone => startClone(pt),
-        .side => |pg| goTo(i, pg),
         .finder => showInFinder(pt.folder),
         .copy_path => {
             copyPath(pt.folder);
             pt.copied = true;
         },
-        .open_browser => openInBrowser(t),
-        .fold => foldSidebar(!side_folded),
         .edit_app => |k| openAppSheet(i, k, .edit_app),
         .remove_app => |k| openAppSheet(i, k, .remove_app),
-        .back => t.web.goBack(),
-        .forward => t.web.goForward(),
-        .reload => t.web.reload(),
         .advanced => pt.advanced = !pt.advanced,
         .choose_build => choosePublr(pt.folder, false),
         .use_pin => choosePublr(pt.folder, true),
-        // Command-click: the admin or the site in the browser, signed in, not in the tab.
-        .admin => if (mods.command) openPathInBrowser(t, "/admin", "") else goTo(i, .admin),
-        .site, .address => if (mods.command) openPathInBrowser(t, "/", "") else goTo(i, .site),
-        // Command-click: the app itself, in the browser, not in its tab.
-        .app => |k| if (mods.command and k < pt.apps.len) {
+        .admin => {
+            if (done) pt.move = null;
+            openInBrowserAt(pt.folder, pt.live, "/admin");
+        },
+        .site, .address => {
+            if (done) pt.move = null;
+            viewSite(pt.folder, pt.live);
+        },
+        .app => |k| if (k < pt.apps.len and pt.apps[k].address.len > 0) {
             var buf: [2048]u8 = undefined;
             platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{pt.apps[k].address}, 0) catch return);
-        } else goTo(i, .{
-            .app = k,
-        }),
+        },
+        .retry => if (pt.move) |m| {
+            pt.move = null;
+            if (m.direction == .up) deploy(pt.folder) else startClone(pt);
+        },
         .callout => if (pt.live.len == 0) openUpgrade(pt.folder) else if (syncing.reviewOf(pt.folder) != null) openReview(pt.folder, pt.live) else syncing.send(pt.folder),
         .rare => |r| switch (r) {
             .rename => if (pt.folder.len > 0) renameLocal(pt.folder) else if (cloudProjectOf(pt.live)) |p| openRename(.{
@@ -3935,34 +3516,11 @@ fn clickProject(i: usize, target: project.Target, mods: platform.event.Mods) voi
     redrawAll();
 }
 
-fn openSite(name: []const u8) void {
-    rememberRecent(name);
-    // A folder linked to Cloud has two tabs of the same name: this one is the local admin's.
-    for (tabs.items, 0..) |t, i| if (t.url == null and t.project == null and std.mem.eql(u8, t.name, name)) return showTab(i);
-    const web = window.addWebView() catch return;
-    const owned = gpa.dupe(u8, name) catch return;
-    tabs.append(gpa, .{
-        .name = owned,
-        .web = web,
-    }) catch return;
-    showTab(tabs.items.len - 1);
-    saveOpenSites();
-
-    // A stopped site stays stopped until the person starts it from the tab.
-    if (stoppedHere(name)) return showStopped(web);
-    signInTab(owned, web);
-}
-
 fn closeTab(i: usize) void {
     const t = tabs.orderedRemove(i);
-    t.web.destroy();
     gpa.free(t.name);
-    if (t.url) |url| gpa.free(url);
-    if (t.project) |pt| {
-        pt.arena.deinit();
-        gpa.destroy(pt);
-    }
-    saveOpenSites();
+    t.project.arena.deinit();
+    gpa.destroy(t.project);
     // `active` still counts the removed tab: put it right before showing anything.
     const was = active;
     active = null;
@@ -3974,89 +3532,10 @@ fn closeTab(i: usize) void {
     redrawAll();
 }
 
-/// A tab's page while its site is stopped: nothing starts until the person asks. `{s}` are
-/// the words, then the button's, in the person's language.
-const stopped_page =
-    \\<!doctype html><meta charset=utf-8>
-    \\<body style="margin:0;height:100vh;display:grid;place-items:center;font:13px -apple-system,sans-serif;color:#888;background:#fff">
-    \\<div style="display:grid;gap:12px;justify-items:center"><p style="margin:0">{s}</p>
-    \\<button onclick="webkit.messageHandlers.native.postMessage('desktop:start')" style="font:inherit;font-weight:500;padding:6px 14px;border-radius:6px;border:0;background:#111;color:#fff;cursor:pointer">{s}</button></div>
-;
-const start_message = "desktop:start";
-
-/// Whether `name` is a site on this Mac whose server is stopped.
-fn stoppedHere(name: []const u8) bool {
-    const s = sites.find(name) orelse return false;
-    return !s.running;
-}
-
-fn showStopped(web: *platform.WebView) void {
-    var page: [2048]u8 = undefined;
-    const words = .{ translated("This site is stopped."), translated("Start") };
-    web.loadHtml(std.fmt.bufPrintSentinel(&page, stopped_page, words, 0) catch return);
-}
-
-/// The stopped page's Start: the tab's site started off the main thread, then the tab
-/// shows what it was opened on.
-fn startFrom(web: *platform.WebView) void {
-    for (tabs.items) |t| if (t.web == web) {
-        const name = if (t.project) |pt| pt.folder else t.name;
-        if (name.len == 0) return;
-        var page: [1024]u8 = undefined;
-        web.loadHtml(std.fmt.bufPrintSentinel(&page, starting_page, .{translated("Starting the site…")}, 0) catch "");
-        const job = gpa.create(StartJob) catch return;
-        job.* = .{
-            .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
-            .web = web,
-        };
-        platform.spawn(StartJob.run, .{job}) catch return;
-        return;
-    };
-}
-
-const StartJob = struct {
-    name: []const u8,
-    web: *platform.WebView,
-
-    fn run(self: *StartJob) void {
-        sites.start(self.name);
-        platform.runOnMain(self, started);
-    }
-
-    fn started(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *StartJob = @ptrCast(@alignCast(ctx));
-        defer gpa.destroy(self);
-        defer gpa.free(self.name);
-        refreshSites();
-        redrawAll();
-        // The tab may have closed while the server started.
-        for (tabs.items, 0..) |t, i| if (t.web == self.web) {
-            if (t.project) |pt| return goTo(i, pt.page);
-            return signInTab(t.name, t.web);
-        };
-    }
-};
-
 /// The sites Desktop started, stopped as it quits.
 fn stopStartedHere() void {
     sites.stopStarted();
 }
-
-fn signInTab(name: []const u8, web: *platform.WebView) void {
-    const job = gpa.create(SignIn) catch return;
-    job.* = .{
-        .name = name,
-        .web = web,
-    };
-    platform.spawn(SignIn.run, .{job}) catch return;
-}
-
-/// A tab's page while its site starts; `{s}` is the words, in the person's language.
-const starting_page =
-    \\<!doctype html><meta charset=utf-8>
-    \\<body style="margin:0;height:100vh;display:grid;place-items:center;font:13px -apple-system,sans-serif;color:#888;background:#fff">
-    \\<p>{s}</p>
-;
 
 // A project elsewhere: its apps listed, or the project cloned here, off the main thread.
 // Without a device token for it, a Cloud project is signed in first (Cloud's sign-on token
@@ -4098,11 +3577,12 @@ const RemoteJob = struct {
         platform.runOnMain(self, finished);
     }
 
-    /// `publr clone`, its progress page opened in the tab the moment the command prints it;
-    /// the page asks what comes down.
+    /// `publr clone --progress json --no-open`: each step it prints drawn on the project's
+    /// dashboard as it comes; the command's own page is never opened. No media comes down
+    /// (Download media does that).
     fn clone(self: *RemoteJob, a: std.mem.Allocator) void {
         var child = std.process.spawn(io, .{
-            .argv = &.{ sites.command_path, "clone", self.live, "--no-open" },
+            .argv = &.{ sites.command_path, "clone", self.live, "--progress", "json", "--no-open" },
             .stdout = .pipe,
             .stderr = .pipe,
         }) catch |e| {
@@ -4111,19 +3591,7 @@ const RemoteJob = struct {
         };
         var buffer: [4096]u8 = undefined;
         var reader = child.stdout.?.readerStreaming(io, &buffer);
-        var last: []const u8 = "";
-        while (reader.interface.takeDelimiter('\n') catch null) |line| {
-            last = a.dupe(u8, line) catch last;
-            const marker = "Follow it at ";
-            const at = std.mem.indexOf(u8, line, marker) orelse continue;
-            const url = std.mem.trim(u8, line[at + marker.len ..], " \r");
-            const opened = gpa.create(PageOpened) catch continue;
-            opened.* = .{
-                .live = gpa.dupe(u8, self.live) catch continue,
-                .url = gpa.dupeSentinel(u8, url, 0) catch continue,
-            };
-            platform.runOnMain(opened, PageOpened.load);
-        }
+        const last = moving.follow(gpa, a, &reader.interface, self.live, moveTold);
         var errors: [4096]u8 = undefined;
         var err_reader = child.stderr.?.readerStreaming(io, &errors);
         const said = err_reader.interface.allocRemaining(a, .limited(1 << 16)) catch "";
@@ -4134,8 +3602,8 @@ const RemoteJob = struct {
         };
         self.ok = term == .exited and term.exited == 0;
         if (!self.ok) {
-            const told = remote.lastLine(said);
-            self.line = if (told.len > 0) told else last;
+            const problem = if (last) |record| record.problem else "";
+            self.line = if (problem.len > 0) problem else remote.lastLine(said);
         }
     }
 
@@ -4156,9 +3624,9 @@ const RemoteJob = struct {
             cloud.signOnTo(syncing.slugOf(live), remoteSignedOn);
             return;
         }
-        const pt = remoteTab(self.live) orelse return;
         switch (self.kind) {
             .apps => {
+                const pt = remoteTab(self.live) orelse return;
                 const a = pt.arena.allocator();
                 const copy = a.alloc(project.App, self.apps.len) catch return;
                 for (self.apps, copy) |app, *to| to.* = .{
@@ -4171,46 +3639,14 @@ const RemoteJob = struct {
                 pt.apps_loading = false;
             },
             .clone => {
-                pt.cloning = false;
-                if (!self.ok) {
-                    pt.note = pt.arena.allocator().dupe(u8, if (self.line.len > 0) self.line else translated("Clone failed")) catch "";
-                } else {
-                    pt.note = "";
+                if (self.ok) {
                     refreshSites();
-                    becameLocal(pt);
-                    // A project on Cloud and on this Mac shows Cloud's copy: on into its admin
-                    // there, past the page's own way into the copy here.
-                    for (tabs.items, 0..) |t, i| if (t.project == pt) {
-                        pt.signed = false;
-                        adminAt(i, "/admin", null);
-                        break;
-                    };
+                    if (remoteTab(self.live)) |pt| becameLocal(pt);
                 }
+                moveEnded(self.live, .down, if (self.ok) null else if (self.line.len > 0) self.line else translated("Clone failed"));
             },
         }
         redrawAll();
-    }
-};
-
-/// A clone's progress page, opened in its project's tab as the admin is.
-const PageOpened = struct {
-    live: []u8,
-    url: [:0]u8,
-
-    fn load(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *PageOpened = @ptrCast(@alignCast(ctx));
-        defer {
-            gpa.free(self.live);
-            gpa.free(self.url);
-            gpa.destroy(self);
-        }
-        for (tabs.items, 0..) |t, i| {
-            const pt = t.project orelse continue;
-            if (pt.live.len == 0 or !std.mem.eql(u8, hostOf(pt.live), hostOf(self.live))) continue;
-            pt.page = .admin;
-            showTab(i);
-            return loadIn(t, self.url);
-        }
     }
 };
 
@@ -4243,10 +3679,9 @@ fn remoteSignedOn(signed: @import("cloud.zig").SignedOn) void {
         defer gpa.free(waiting.live);
         if (signed.problem == null and signed.token.len > 0) {
             startRemote(waiting.kind, waiting.live, signed.token);
-        } else if (remoteTab(waiting.live)) |pt| {
-            pt.cloning = false;
-            pt.apps_loading = false;
-            if (waiting.kind == .clone) pt.note = translated("Sign-in failed");
+        } else {
+            if (remoteTab(waiting.live)) |pt| pt.apps_loading = false;
+            if (waiting.kind == .clone) moveEnded(waiting.live, .down, translated("Sign-in failed"));
         }
     }
     redrawAll();
@@ -4255,16 +3690,19 @@ fn remoteSignedOn(signed: @import("cloud.zig").SignedOn) void {
 /// The open tab of the project live at `live`, if any.
 fn remoteTab(live: []const u8) ?*ProjectTab {
     for (tabs.items) |t| {
-        const pt = t.project orelse continue;
+        const pt = t.project;
         if (pt.live.len > 0 and std.mem.eql(u8, hostOf(pt.live), hostOf(live))) return pt;
     }
     return null;
 }
 
 fn startClone(pt: *ProjectTab) void {
-    if (pt.cloning or pt.live.len == 0 or pt.folder.len > 0) return;
-    pt.cloning = true;
-    pt.note = "";
+    if (pt.live.len == 0 or pt.folder.len > 0) return;
+    if (pt.move) |m| if (m.running()) return;
+    pt.move = .{
+        .direction = .down,
+        .phase = .packing,
+    };
     startRemote(.clone, pt.live, "");
 }
 
@@ -4286,8 +3724,8 @@ fn refreshSites() void {
 /// Desktop or by `publr deploy`) carries its live address, a link taken away leaves it, and a
 /// Cloud project that came to this Mac gets its folder.
 fn syncTabs() void {
-    for (tabs.items) |*t| {
-        const pt = t.project orelse continue;
+    for (tabs.items) |t| {
+        const pt = t.project;
         if (pt.folder.len == 0) {
             if (pt.live.len > 0) becameLocal(pt);
             continue;
@@ -4296,9 +3734,6 @@ fn syncTabs() void {
         if (std.mem.eql(u8, s.live, pt.live)) continue;
         const a = pt.arena.allocator();
         pt.live = a.dupe(u8, s.live) catch continue;
-        if (t.url) |old| gpa.free(old);
-        t.url = if (pt.live.len > 0) adminOf(pt.live) else null;
-        pt.signed = false;
         var db: [512]u8 = undefined;
         const base = if (pt.live.len > 0) pt.live else s.address;
         pt.apps = project.readApps(io, a, siteDir(&db, pt.folder), base);
@@ -4320,43 +3755,15 @@ fn becameLocal(pt: *ProjectTab) void {
     }
 }
 
-const SignIn = struct {
-    name: []const u8,
-    web: *platform.WebView,
-    /// The page it opens on: the admin's, or the site's.
-    path: []const u8 = "/admin",
-    /// `path` is the job's own copy, freed with it.
-    owns_path: bool = false,
-    link: ?[:0]u8 = null,
-
-    fn run(self: *SignIn) void {
-        self.link = sites.signInLink(self.name, self.path) catch |e| blk: {
-            std.debug.print("desktop: signing in to {s} failed: {}\n", .{ self.name, e });
-            break :blk null;
-        };
-        platform.runOnMain(self, load);
-    }
-
-    fn load(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *SignIn = @ptrCast(@alignCast(ctx));
-        defer gpa.destroy(self);
-        defer if (self.owns_path) gpa.free(self.path);
-        const link = self.link orelse return;
-        defer gpa.free(link);
-        // The tab may have closed while the server started.
-        for (tabs.items) |t| if (t.web == self.web) return self.web.loadUrl(link);
-    }
-};
-
 fn onMenu(_: ?*anyopaque, tag: u32) void {
     switch (tag) {
-        // A page in a web view loads again; anything Desktop draws (Home, an Overview) reads
-        // the sites and the Cloud projects again.
-        Tag.reload => {
-            if (active) |i| if (webShown(tabs.items[i])) return tabs.items[i].web.reload();
-            refreshAll();
+        // Home and a dashboard read the sites and the Cloud projects again.
+        Tag.reload => refreshAll(),
+        // The project's admin, signed in, as its Open admin does.
+        Tag.open_in_browser => if (active) |i| {
+            const pt = tabs.items[i].project;
+            openInBrowserAt(pt.folder, pt.live, "/admin");
         },
-        Tag.open_in_browser => if (active) |i| openInBrowser(tabs.items[i]),
         Tag.home => showHome(),
         Tag.close_tab => if (active) |i| closeTab(i) else window.close(),
         Tag.refresh_sites => refreshAll(),
@@ -4377,93 +3784,10 @@ fn onMenu(_: ?*anyopaque, tag: u32) void {
     }
 }
 
-/// The page the tab shows, in the browser, signed in there too (the tab's session is its
-/// own).
-/// The same page, on the same copy: a project on Cloud signs in there through a one-time
-/// sign-on landing on it; a site on this Mac through the command's link. A page of the
-/// admin stays the admin's, a page of the site the site's (the sign-on takes it on there).
-fn openInBrowser(t: Tab) void {
-    const address = t.web.address();
-    // A page elsewhere (a link that loaded here): that page itself.
-    if (t.project) |pt| if (address.len > 0 and !projectsOwn(pt, address)) {
-        var outside: [4096]u8 = undefined;
-        return platform.openInBrowser(std.fmt.bufPrintSentinel(&outside, "{s}", .{address}, 0) catch return);
-    };
-    var path: []const u8 = "/";
-    if (std.mem.indexOf(u8, address, "://")) |scheme| {
-        if (std.mem.indexOfScalarPos(u8, address, scheme + 3, '/')) |slash| path = address[slash..];
-    }
-    // A sign-on link is for one use: the admin itself instead.
-    if (std.mem.startsWith(u8, path, "/auth/")) path = "/admin";
-    openPathInBrowser(t, path, address);
-}
-
-/// The tab's site at `path` (`/`, `/admin`) in the browser, signed in: through the command's
-/// link on this Mac, Cloud's one-time sign-on for a project there. `address` is what opens
-/// when Desktop is not signed in to Cloud (empty: the live site at `path`).
-fn openPathInBrowser(t: Tab, path: []const u8, address: []const u8) void {
-    // A site on a server: the page itself; the browser keeps its own sign-in there.
-    if (t.server) {
-        var buf: [2048]u8 = undefined;
-        const base = std.mem.trimEnd(u8, t.url.?, "/");
-        return platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ base, path }, 0) catch return);
-    }
-    const pt = t.project orelse return sites.openInBrowser(t.name, path);
-    if (pt.live.len == 0) return sites.openInBrowser(if (pt.folder.len > 0) pt.folder else t.name, path);
-    if (cloud.token == null) {
-        var buf: [2048]u8 = undefined;
-        const url = if (address.len > 0)
-            std.fmt.bufPrintSentinel(&buf, "{s}", .{address}, 0)
-        else if (std.mem.eql(u8, path, "/admin") and t.url != null)
-            std.fmt.bufPrintSentinel(&buf, "{s}", .{t.url.?}, 0)
-        else
-            std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ std.mem.trimEnd(u8, pt.live, "/"), path }, 0);
-        return platform.openInBrowser(url catch return);
-    }
-    if (sign_on_return) |old| gpa.free(old);
-    sign_on_return = gpa.dupe(u8, path) catch null;
-    cloud.signOnTo(syncing.slugOf(pt.live), browserSignedOn);
-}
-
-/// A Cloud project's page in the browser, signed in there by the one-time sign-on.
-fn browserSignedOn(signed: @import("cloud.zig").SignedOn) void {
-    if (signed.problem) |pr| {
-        std.debug.print("desktop: signing in to {s} for the browser: {s}\n", .{ signed.slug, pr });
-        return;
-    }
-    platform.openInBrowser(withReturn(signed.url));
-}
-
 // What Desktop keeps between starts.
 
 fn statePath(buf: []u8, name: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ support_dir, name }) catch "";
-}
-
-fn reopenSites() void {
-    var pb: [1024]u8 = undefined;
-    const saved = Io.Dir.cwd().readFileAlloc(io, statePath(&pb, "open-sites"), gpa, .limited(64 * 1024)) catch return;
-    defer gpa.free(saved);
-    var it = std.mem.tokenizeScalar(u8, saved, '\n');
-    while (it.next()) |name| if (sites.find(name) != null) openSite(name);
-}
-
-fn saveOpenSites() void {
-    // A timing run's tab is not the person's.
-    if (timing_site != null) return;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    // Only local sites' tabs come back as they were; a Cloud tab needs a fresh sign-on.
-    for (tabs.items) |t| {
-        if (t.url != null or t.project != null) continue;
-        out.appendSlice(gpa, t.name) catch return;
-        out.append(gpa, '\n') catch return;
-    }
-    var pb: [1024]u8 = undefined;
-    Io.Dir.cwd().writeFile(io, .{
-        .sub_path = statePath(&pb, "open-sites"),
-        .data = out.items,
-    }) catch {};
 }
 
 fn loadRecents() void {
@@ -4510,6 +3834,7 @@ fn saveRecents() void {
 
 test {
     _ = deploying;
+    _ = moving;
     _ = updating;
     _ = @import("cloud.zig");
     _ = bar;

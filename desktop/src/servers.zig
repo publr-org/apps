@@ -1,9 +1,10 @@
-//! Sites on servers: self-hosted Publr sites, on their owners' servers, opened by address.
+//! Sites on servers: self-hosted Publr sites, on their owners' servers, added by address.
 //! Desktop keeps their addresses (its state file `servers`, one a line); the sign-in is the
-//! `publr` command's (`publr login <address> --scope admin`), its token in the command's
-//! `credentials` beside every other sign-in, so agents in a terminal share it. Opening one
-//! asks the site for a one-time link (`sign_on.issue`) that lands in its admin signed in.
-//! Desktop never runs, updates or changes such a site.
+//! `publr` command's (`publr login <address>`, its default access), its token in the
+//! command's `credentials` beside every other sign-in, so agents in a terminal share it. The
+//! token lists the site's apps; it never signs a page in: the site's pages open in the
+//! person's browser, which keeps its own sign-in there. Desktop never runs, updates or
+//! changes such a site.
 
 const std = @import("std");
 const platform = @import("platform");
@@ -15,7 +16,6 @@ const syncing = @import("sync.zig");
 pub const listed_max: u32 = 256;
 /// How long a sign-in waits for its person in the browser: core's ten minutes, and a little.
 const login_s_max: i64 = 11 * 60;
-const reply_bytes_max: u32 = 64 * 1024;
 
 pub const Servers = struct {
     gpa: std.mem.Allocator,
@@ -27,7 +27,7 @@ pub const Servers = struct {
     path: []const u8,
     /// Something Home shows changed.
     changed: *const fn () void,
-    /// A sign-in finished: the site's address, to open its tab.
+    /// A site was added, signed in: its address, to open its admin.
     added: *const fn (address: []const u8) void,
     /// Print the approve link instead of opening the browser (tests drive the browser).
     no_browser: bool = false,
@@ -96,9 +96,9 @@ pub const Servers = struct {
         self.readSignIns();
     }
 
-    /// Signs this computer in to the site at `typed` (an address as the person typed it):
-    /// the site's approve page opens in the browser; `added` hears once it was approved,
-    /// `problem` says why not otherwise.
+    /// Signs this computer in to the site at `typed` (an address as the person typed it): the
+    /// site's approve page opens in the browser, unless this computer is signed in there
+    /// already; `added` hears once it is added, `problem` says why not otherwise.
     pub fn add(self: *Servers, typed: []const u8) void {
         if (self.adding != null) return;
         self.clearProblem();
@@ -136,23 +136,6 @@ pub const Servers = struct {
             self.gpa.destroy(job);
         };
         self.changed();
-    }
-
-    /// A one-time link into the site's admin for this computer's device (`sign_on.issue`),
-    /// given to `done` on the main thread; null when the site made none (an older Publr, the
-    /// admin not allowed, the site unreachable): its own login then.
-    pub fn link(self: *Servers, address: []const u8, done: *const fn (address: []const u8, url: ?[]const u8) void) void {
-        const job = self.gpa.create(Job) catch return;
-        job.* = .{
-            .servers = self,
-            .command = .link,
-            .address = self.gpa.dupe(u8, address) catch return self.gpa.destroy(job),
-            .linked = done,
-        };
-        platform.spawn(Job.run, .{job}) catch {
-            self.gpa.free(job.address);
-            self.gpa.destroy(job);
-        };
     }
 
     pub fn clearProblem(self: *Servers) void {
@@ -223,11 +206,10 @@ fn problemOf(said: []const u8) []const u8 {
 
 const Job = struct {
     servers: *Servers,
-    command: enum { login, logout, link },
+    command: enum { login, logout },
     address: []u8,
-    linked: ?*const fn (address: []const u8, url: ?[]const u8) void = null,
     ok: bool = false,
-    /// `login`: the address the command signed in to; `link`: the link.
+    /// `login`: the address the command signed in to (or this computer was already).
     result: []u8 = &.{},
     why: []u8 = &.{},
 
@@ -240,12 +222,21 @@ const Job = struct {
         const s = job.servers;
         switch (job.command) {
             .login => {
+                // Signed in here already (a terminal's `publr login`, say): listed as it is.
+                var arena: std.heap.ArenaAllocator = .init(s.gpa);
+                defer arena.deinit();
+                if (remote.tokenFor(s.io, arena.allocator(), s.env, job.address) != null) {
+                    const held = try core.credentials.normalize(arena.allocator(), job.address) orelse return;
+                    job.result = try s.gpa.dupe(u8, held);
+                    job.ok = true;
+                    return;
+                }
                 var nb: [160]u8 = undefined;
                 const name = deviceName(s, &nb);
                 const argv: []const []const u8 = if (s.no_browser)
-                    &.{ s.publr, "login", job.address, "--scope", "admin", "--name", name, "--no-browser" }
+                    &.{ s.publr, "login", job.address, "--name", name, "--no-browser" }
                 else
-                    &.{ s.publr, "login", job.address, "--scope", "admin", "--name", name };
+                    &.{ s.publr, "login", job.address, "--name", name };
                 const result = try std.process.run(s.gpa, s.io, .{
                     .argv = argv,
                     .environ_map = s.env,
@@ -277,34 +268,6 @@ const Job = struct {
                 s.gpa.free(result.stderr);
                 job.ok = true;
             },
-            .link => {
-                var arena: std.heap.ArenaAllocator = .init(s.gpa);
-                defer arena.deinit();
-                const a = arena.allocator();
-                const token = remote.tokenFor(s.io, a, s.env, job.address) orelse return;
-                const base = std.mem.trimEnd(u8, job.address, "/");
-                const reply = try core.remote.post(s.io, a, .{
-                    .url = try std.fmt.allocPrint(a, "{s}/api/sign_on.issue", .{base}),
-                    .payload = "{}",
-                    .token = token,
-                });
-                if (reply.status != .ok or reply.body.len > reply_bytes_max) {
-                    std.debug.print("desktop: {s} made no sign-in link: {d}\n", .{ job.address, @intFromEnum(reply.status) });
-                    return;
-                }
-                // `{ "result": { "path", "expires_at" }, "meta": {} }`, as `/api/` answers.
-                const Issued = struct {
-                    result: struct {
-                        path: []const u8 = "",
-                    } = .{},
-                };
-                const issued = try std.json.parseFromSliceLeaky(Issued, a, reply.body, .{
-                    .ignore_unknown_fields = true,
-                });
-                if (!std.mem.startsWith(u8, issued.result.path, "/auth/sign-on?code=")) return;
-                job.result = try std.fmt.allocPrint(s.gpa, "{s}{s}", .{ base, issued.result.path });
-                job.ok = true;
-            },
         }
     }
 
@@ -333,7 +296,6 @@ const Job = struct {
                 s.readSignIns();
                 s.changed();
             },
-            .link => if (job.linked) |done| done(job.address, if (job.ok) job.result else null),
         }
     }
 };
