@@ -14,7 +14,14 @@ const picture_width = 640;
 
 /// Sent by the page once it has loaded and painted.
 const ready_message = "desktop:thumb-ready";
+// The page never sets the cursor: this web view lies under Desktop's own drawing, and a page
+// hiding it (a kiosk's screen, `cursor: none`) would hide it over the whole window.
 const ready_script =
+    \\addEventListener('DOMContentLoaded', () => {
+    \\  const style = document.createElement('style');
+    \\  style.textContent = '*, *::before, *::after { cursor: default !important; }';
+    \\  document.documentElement.append(style);
+    \\});
     \\addEventListener('load', () => requestAnimationFrame(() => setTimeout(() => {
     \\  webkit.messageHandlers.native.postMessage('desktop:thumb-ready');
     \\}, 400)));
@@ -85,7 +92,9 @@ pub const Thumbs = struct {
     }
 
     fn next(self: *Thumbs) void {
-        if (self.queue.items.len == 0) return;
+        // Nothing left: a blank page, so the last site's page stops running (its scripts, a
+        // live island's connection) and its cursor never reaches the window.
+        if (self.queue.items.len == 0) return self.web.loadHtml("<!doctype html>");
         const job = self.queue.orderedRemove(0);
         self.current = job;
         self.web.loadUrl(job.address);
