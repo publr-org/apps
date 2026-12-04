@@ -15,6 +15,7 @@ const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 const translated_count = i18n.translated_count;
 const centred = @import("bar.zig").centred;
+const empty = @import("empty.zig");
 
 pub const sidebar_width: f32 = 240;
 const header_height: f32 = 48;
@@ -136,6 +137,8 @@ pub const Target = union(enum) {
     /// Every site on this Mac and every Cloud project read again.
     refresh,
     new_site,
+    /// The button of the empty state, when a view has nothing in it: what `emptyAction` says.
+    empty_action,
     item: usize,
     item_menu: usize,
     menu_item: usize,
@@ -499,6 +502,94 @@ fn menuItemRect(s: State, k: usize) ui.Rect {
     };
 }
 
+// The empty state: what a view with no projects says, and its button.
+
+/// What the empty state's button does.
+pub const EmptyAction = enum {
+    none,
+    new_project,
+    add_site,
+    sign_in,
+};
+
+pub fn emptyAction(s: State) EmptyAction {
+    return switch (s.view) {
+        .all, .local, .space => .new_project,
+        .servers => .add_site,
+        .cloud => if (s.account == .signed_out) .sign_in else .none,
+        .recents, .folder, .dev, .settings => .none,
+    };
+}
+
+fn emptyState(s: State) empty.State {
+    const action: ?[]const u8 = switch (emptyAction(s)) {
+        .none => null,
+        .new_project => translated("New project"),
+        .add_site => translated("Add site"),
+        .sign_in => translated("Sign in to Publr Cloud"),
+    };
+    var o: empty.State = switch (s.view) {
+        .recents => .{
+            .icon = icons.clock_rewind,
+            .title = translated("Nothing opened yet"),
+            .description = translated("Projects you open show up here."),
+        },
+        .all => .{
+            .icon = icons.layout_grid,
+            .title = translated("No projects yet"),
+            .description = translated("New project makes your first one, on this Mac or on Cloud."),
+        },
+        .local => .{
+            .icon = icons.device_desktop,
+            .title = translated("No projects on this Mac"),
+            .description = translated("New project makes one in your projects folder."),
+        },
+        .folder => .{
+            .icon = icons.folder,
+            .title = translated("No projects in this folder"),
+            .description = translated("Projects made or cloned into it show up here."),
+        },
+        .cloud => switch (s.account) {
+            .signed_in => .{
+                .icon = icons.globe,
+                .title = translated("Nothing shared on Cloud yet"),
+                .description = translated("Share on Cloud, in a project\u{2019}s menu, puts one there."),
+            },
+            .signed_out => .{
+                .icon = icons.globe,
+                .title = translated("Not signed in"),
+                .description = translated("Sign in to see the projects shared on Publr Cloud."),
+            },
+            .signing_in => .{
+                .icon = icons.globe,
+                .title = translated("Signing in"),
+                .description = translated("Finish in your browser, and the projects shared on Cloud show up here."),
+            },
+        },
+        .space => .{
+            .icon = icons.folder,
+            .title = translated("No projects in this space"),
+            .description = translated("Projects made or shared into this space show up here."),
+        },
+        .servers => .{
+            .icon = icons.stack,
+            .title = translated("No self-hosted sites yet"),
+            .description = translated("Add site opens a Publr you run on your own server, by its address."),
+        },
+        .dev => .{
+            .icon = icons.code,
+            .title = translated("No dev builds"),
+            .description = translated("Sites a development build of Publr made show up here."),
+        },
+        .settings => .{
+            .title = "",
+        },
+    };
+    o.action = action;
+    o.hovered = same(s.hover, .empty_action);
+    return o;
+}
+
 // Hit testing.
 
 pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
@@ -543,6 +634,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
         return .none;
     }
     if (!contentRect(s).contains(x, y)) return .none;
+    if (s.items.len == 0 and empty.hit(u, contentRect(s), emptyState(s), x, y)) return .empty_action;
     for (0..s.items.len) |i| {
         if (!itemRect(s, i).contains(x, y)) continue;
         if (itemMenuRect(s, i).contains(x, y)) return .{ .item_menu = i };
@@ -570,6 +662,7 @@ pub fn targetRect(s: State, u: *ui.Ui, t: Target) ?ui.Rect {
         .show_list => layoutRect(s, .list),
         .refresh => refreshRect(s),
         .new_site => newSiteRect(s, u),
+        .empty_action => empty.actionRect(u, contentRect(s), emptyState(s)),
         // Clipped to the content: the item may be half scrolled out.
         .item, .item_menu => |i| clipTo(itemRect(s, i), contentRect(s)),
     };
@@ -907,29 +1000,7 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
 
 fn drawContent(u: *ui.Ui, s: State, t: *const Theme) !void {
     const c = contentRect(s);
-    if (s.items.len == 0) {
-        const empty = switch (s.view) {
-            .recents => translated("Projects you open show up here."),
-            .all => translated("No projects yet. New project makes one."),
-            .local => translated("No projects on this Mac yet. New project makes one."),
-            .dev => "",
-            .servers => translated("No self-hosted sites yet. Add site opens one by its address: a Publr you run on your own server."),
-            .folder => translated("No projects in this folder yet."),
-            .cloud => translated("Nothing shared on Cloud yet. Share on Cloud, from a project's menu, puts one there."),
-            .space => translated("No projects in this space yet. New project makes one."),
-            .settings => "",
-        };
-        try u.text(.{
-            .x = c.x + pad,
-            .y = c.y + 8,
-            .w = c.w - 2 * pad,
-            .h = 20,
-        }, empty, .{
-            .size = 13,
-            .color = t.text2,
-        });
-        return;
-    }
+    if (s.items.len == 0) return empty.draw(u, t, c, emptyState(s));
     try u.beginClip(c);
     const sections = grouped(s);
     if (s.layout == .list and !sections) try u.rect(.{

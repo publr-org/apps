@@ -14,6 +14,7 @@ const Theme = @import("theme.zig").Theme;
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 const centred = @import("bar.zig").centred;
+const empty = @import("empty.zig");
 
 const content_max: f32 = 1080;
 const pad: f32 = 40;
@@ -106,6 +107,8 @@ pub const Target = union(enum) {
     callout,
     /// A move that stopped: Try again.
     retry,
+    /// The apps that could not be read: Open admin, as the header's.
+    apps_admin,
     /// An app's card: the app in the browser.
     app: usize,
     finder,
@@ -389,25 +392,45 @@ fn cardsShown(s: State) usize {
     return if (s.apps_loading) loading_cards else s.apps.len;
 }
 
-fn detailsTop(s: State) f32 {
-    // No cards: the line that says why takes their place.
-    if (cardsShown(s) == 0) return appsTop(s) + 56 + empty_apps_height + 28;
+fn detailsTop(s: State, u: *ui.Ui) f32 {
+    // No cards: the empty state takes their place.
+    if (cardsShown(s) == 0) return appsTop(s) + 56 + empty.height(u, emptyApps(s), contentWidth(s)) + 28;
     const lines = (cardsShown(s) + columns(s) - 1) / columns(s);
     return appsTop(s) + 56 + (cardHeight(s) + card_gap) * @as(f32, @floatFromInt(lines)) + 28;
 }
 
-/// The words in place of the app cards when there are none, or none could be read.
-const empty_apps_height: f32 = 40;
-
-fn emptyAppsText(s: State) []const u8 {
-    if (s.apps_unread) return translated("Desktop could not read its apps: something in front of the site, a sign-in or a proxy, answered instead. Open admin shows them.");
-    return translated("No apps yet.");
+/// What shows in place of the app cards when there are none, or none could be read.
+fn emptyApps(s: State) empty.State {
+    if (s.apps_unread) return .{
+        .icon = icons.alert_triangle,
+        .title = translated("Desktop couldn\u{2019}t read its apps"),
+        .description = translated("Something in front of the site, a sign-in or a proxy, answered instead."),
+        .action = translated("Open admin"),
+        .primary = false,
+        .compact = true,
+        .hovered = same(s.hover, .apps_admin),
+    };
+    return .{
+        .icon = icons.layout_grid,
+        .title = translated("No apps yet"),
+        .description = if (s.folder.len > 0) translated("Each folder in the project\u{2019}s apps folder is an app, and shows up here.") else translated("Apps added to the site show up here."),
+        .compact = true,
+    };
 }
 
-fn detailRow(s: State, k: usize) ui.Rect {
+fn emptyAppsRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = detailsTop(s) + 56 + row_height * @as(f32, @floatFromInt(k)),
+        .y = appsTop(s) + 56,
+        .w = contentWidth(s),
+        .h = empty.height(u, emptyApps(s), contentWidth(s)),
+    };
+}
+
+fn detailRow(s: State, u: *ui.Ui, k: usize) ui.Rect {
+    return .{
+        .x = contentX(s),
+        .y = detailsTop(s, u) + 56 + row_height * @as(f32, @floatFromInt(k)),
         .w = contentWidth(s),
         .h = row_height,
     };
@@ -468,7 +491,7 @@ fn copyRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
 }
 
 fn finderRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
-    const r = detailRow(s, list.len - 1);
+    const r = detailRow(s, u, list.len - 1);
     const w = u.measure(translated("Show in Finder"), button_text) + 4;
     return .{
         .x = r.x + r.w - w,
@@ -480,44 +503,44 @@ fn finderRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
 
 // Advanced: a fold at the details' foot, for local projects; the build of Publr it runs.
 
-fn lastDetailBottom(s: State) f32 {
+fn lastDetailBottom(s: State, u: *ui.Ui) f32 {
     var list: [5]Detail = undefined;
-    const last = detailRow(s, details(s, &list).len - 1);
+    const last = detailRow(s, u, details(s, &list).len - 1);
     return last.y + last.h;
 }
 
-fn advancedRect(s: State) ui.Rect {
+fn advancedRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s) - 8,
-        .y = lastDetailBottom(s) + 16,
+        .y = lastDetailBottom(s, u) + 16,
         .w = contentWidth(s) + 16,
         .h = 32,
     };
 }
 
 /// The fold's first line, under its row.
-fn advancedTop(s: State) f32 {
-    const a = advancedRect(s);
+fn advancedTop(s: State, u: *ui.Ui) f32 {
+    const a = advancedRect(s, u);
     return a.y + a.h + 8;
 }
 
 /// The chosen build's path box, when the fold says one.
-fn buildRect(s: State) ui.Rect {
+fn buildRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = advancedTop(s) + 24,
+        .y = advancedTop(s, u) + 24,
         .w = contentWidth(s),
         .h = 32,
     };
 }
 
 /// The fold's buttons: under the path when a build is chosen, else under the version.
-fn buttonsTop(s: State) f32 {
+fn buttonsTop(s: State, u: *ui.Ui) f32 {
     if (s.own_build.len > 0 or s.shared_build.len > 0) {
-        const b = buildRect(s);
+        const b = buildRect(s, u);
         return b.y + b.h + 12;
     }
-    return advancedTop(s) + 30;
+    return advancedTop(s, u) + 30;
 }
 
 fn chooseBuildLabel() []const u8 {
@@ -527,7 +550,7 @@ fn chooseBuildLabel() []const u8 {
 fn chooseBuildRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = buttonsTop(s),
+        .y = buttonsTop(s, u),
         .w = u.measure(chooseBuildLabel(), button_text) + 32,
         .h = 32,
     };
@@ -549,20 +572,20 @@ fn usePinLabel(s: State, buf: []u8) []const u8 {
 }
 
 /// Where the dashboard's last line ends: the details' foot, or the open fold's buttons.
-fn dashboardBottom(s: State) f32 {
-    if (s.folder.len == 0) return lastDetailBottom(s);
+fn dashboardBottom(s: State, u: *ui.Ui) f32 {
+    if (s.folder.len == 0) return lastDetailBottom(s, u);
     if (!s.advanced) {
-        const a = advancedRect(s);
+        const a = advancedRect(s, u);
         return a.y + a.h;
     }
-    return buttonsTop(s) + 32;
+    return buttonsTop(s, u) + 32;
 }
 
 /// How far the dashboard scrolls: to the last detail's foot.
-pub fn maxScroll(s: State) f32 {
+pub fn maxScroll(s: State, u: *ui.Ui) f32 {
     var at_top = s;
     at_top.scroll = 0;
-    return @max(0, dashboardBottom(at_top) + pad - s.height);
+    return @max(0, dashboardBottom(at_top, u) + pad - s.height);
 }
 
 fn rareList(s: State, out: *[7]Rare) []const Rare {
@@ -647,6 +670,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     } else if (s.callout != .none and s.callout != .failed) {
         if (calloutButton(s, u).contains(x, y)) return .callout;
     }
+    if (cardsShown(s) == 0 and empty.hit(u, emptyAppsRect(s, u), emptyApps(s), x, y)) return .apps_admin;
     for (0..s.apps.len) |k| {
         if (appEditRect(s, u, k).contains(x, y)) return .{ .edit_app = k };
         if (appRemoveRect(s, u, k).contains(x, y)) return .{ .remove_app = k };
@@ -657,7 +681,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     if (s.folder.len > 0 and finderRect(s, u, shown).contains(x, y)) return .finder;
     if (s.folder.len > 0 and copyRect(s, u, shown).contains(x, y)) return .copy_path;
     if (s.folder.len == 0) return .none;
-    if (advancedRect(s).contains(x, y)) return .advanced;
+    if (advancedRect(s, u).contains(x, y)) return .advanced;
     if (!s.advanced) return .none;
     if (chooseBuildRect(s, u).contains(x, y)) return .choose_build;
     var buf: [64]u8 = undefined;
@@ -1073,18 +1097,7 @@ fn drawApps(u: *ui.Ui, s: State, t: *const Theme) !void {
         for (0..loading_cards) |k| try loadingCard(u, s, t, k);
         return;
     }
-    if (s.apps.len == 0) {
-        try u.text(.{
-            .x = contentX(s),
-            .y = appsTop(s) + 56,
-            .w = contentWidth(s),
-            .h = 20,
-        }, emptyAppsText(s), .{
-            .size = 13,
-            .color = t.text2,
-        });
-        return;
-    }
+    if (s.apps.len == 0) return empty.draw(u, t, emptyAppsRect(s, u), emptyApps(s));
     for (s.apps, 0..) |app, k| try appCard(u, s, t, app, k);
 }
 
@@ -1208,12 +1221,12 @@ fn appCard(u: *ui.Ui, s: State, t: *const Theme, app: App, k: usize) !void {
 }
 
 fn drawDetails(u: *ui.Ui, s: State, t: *const Theme) !void {
-    try sectionHead(u, s, t, detailsTop(s), translated("Project details"), null);
+    try sectionHead(u, s, t, detailsTop(s, u), translated("Project details"), null);
     var list: [5]Detail = undefined;
     const shown = details(s, &list);
     const buttons_room = @max(240, u.measure(copyLabel(), button_text) + u.measure(translated("Show in Finder"), button_text) + 48);
     for (shown, 0..) |d, k| {
-        const r = detailRow(s, k);
+        const r = detailRow(s, u, k);
         try u.rect(.{
             .x = r.x,
             .y = r.y,
@@ -1260,7 +1273,7 @@ fn drawDetails(u: *ui.Ui, s: State, t: *const Theme) !void {
 /// Advanced, folded by default: the version of Publr the project runs, or the build chosen
 /// instead, and how to change it.
 fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const a = advancedRect(s);
+    const a = advancedRect(s, u);
     if (same(s.hover, .advanced)) try u.rect(a, t.hover, 8);
     try u.icon(.{
         .x = a.x + 8,
@@ -1284,7 +1297,7 @@ fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
     const w = contentWidth(s);
     const line: ui.Rect = .{
         .x = x,
-        .y = advancedTop(s),
+        .y = advancedTop(s, u),
         .w = w,
         .h = 20,
     };
@@ -1295,7 +1308,7 @@ fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
             .size = 13,
             .color = t.text,
         });
-        const b = buildRect(s);
+        const b = buildRect(s, u);
         try u.box(b, .{
             .fill = t.hover,
             .radius = 8,

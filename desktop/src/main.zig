@@ -462,7 +462,7 @@ pub fn main(init: std.process.Init) !void {
         if (active) |i| {
             const pt = tabs.items[i].project;
             pt.advanced = true;
-            pt.scroll = project.maxScroll(projectPage(i));
+            pt.scroll = project.maxScroll(projectPage(i), u);
         }
     };
     if (env.get("DESKTOP_SIGN_IN") != null and cloud.status == .signed_out) cloud.signIn();
@@ -1219,7 +1219,7 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
             const pt = tabs.items[i].project;
             if (pt.menu_open) return;
             const dy: f32 = @floatCast(if (sc.precise) sc.dy else sc.dy * 10);
-            const next = std.math.clamp(pt.scroll - dy, 0, project.maxScroll(projectPage(i)));
+            const next = std.math.clamp(pt.scroll - dy, 0, project.maxScroll(projectPage(i), u));
             if (next != pt.scroll) {
                 pt.scroll = next;
                 redrawAll();
@@ -1373,6 +1373,12 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
         },
         .new_site => if (view == .servers) openAddServer() else openNewSite(),
         .sign_in => if (cloud.status == .signed_out) cloud.signIn(),
+        .empty_action => switch (home.emptyAction(homeState())) {
+            .new_project => openNewSite(),
+            .add_site => openAddServer(),
+            .sign_in => if (cloud.status == .signed_out) cloud.signIn(),
+            .none => {},
+        },
         .account => menu = .{
             .of = .account,
             .x = 8,
@@ -3530,7 +3536,7 @@ fn clickProject(i: usize, target: project.Target) void {
         .advanced => pt.advanced = !pt.advanced,
         .choose_build => choosePublr(pt.folder, false),
         .use_pin => choosePublr(pt.folder, true),
-        .admin => {
+        .admin, .apps_admin => {
             if (done) pt.move = null;
             if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
         },
