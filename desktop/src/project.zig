@@ -163,6 +163,8 @@ pub const State = struct {
     move: ?moving.State = null,
     /// Its apps are being asked of the Publr it lives on: placeholder cards meanwhile.
     apps_loading: bool = false,
+    /// Its apps could not be read from where it lives (a proxy's sign-in in front of it, say).
+    apps_unread: bool = false,
     apps: []const App,
     /// Each app's picture in the `ui`, by the apps' order; null where there is none yet.
     app_thumbs: []const ?[]const u8,
@@ -388,8 +390,18 @@ fn cardsShown(s: State) usize {
 }
 
 fn detailsTop(s: State) f32 {
-    const lines = (@max(cardsShown(s), 1) + columns(s) - 1) / columns(s);
+    // No cards: the line that says why takes their place.
+    if (cardsShown(s) == 0) return appsTop(s) + 56 + empty_apps_height + 28;
+    const lines = (cardsShown(s) + columns(s) - 1) / columns(s);
     return appsTop(s) + 56 + (cardHeight(s) + card_gap) * @as(f32, @floatFromInt(lines)) + 28;
+}
+
+/// The words in place of the app cards when there are none, or none could be read.
+const empty_apps_height: f32 = 40;
+
+fn emptyAppsText(s: State) []const u8 {
+    if (s.apps_unread) return translated("Desktop could not read its apps: something in front of the site, a sign-in or a proxy, answered instead. Open admin shows them.");
+    return translated("No apps yet.");
 }
 
 fn detailRow(s: State, k: usize) ui.Rect {
@@ -1054,20 +1066,20 @@ fn sectionHead(u: *ui.Ui, s: State, t: *const Theme, y: f32, title: []const u8, 
 }
 
 fn drawApps(u: *ui.Ui, s: State, t: *const Theme) !void {
-    // A remote project's count shows once its apps are known; none known says nothing.
-    const known = s.folder.len > 0 or s.apps.len > 0;
+    // The count shows once the apps are known; none read says nothing of how many.
+    const known = !s.apps_unread;
     try sectionHead(u, s, t, appsTop(s), translated("Apps"), if (known and !s.apps_loading) s.apps.len else null);
     if (s.apps_loading) {
         for (0..loading_cards) |k| try loadingCard(u, s, t, k);
         return;
     }
     if (s.apps.len == 0) {
-        if (s.folder.len > 0) try u.text(.{
+        try u.text(.{
             .x = contentX(s),
             .y = appsTop(s) + 56,
             .w = contentWidth(s),
             .h = 20,
-        }, translated("No apps yet."), .{
+        }, emptyAppsText(s), .{
             .size = 13,
             .color = t.text2,
         });

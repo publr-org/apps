@@ -116,6 +116,8 @@ const ProjectTab = struct {
     server: bool = false,
     space: []const u8 = "",
     apps: []const project.App = &.{},
+    /// Its apps could not be read from where it lives (a proxy in front, say).
+    apps_unread: bool = false,
     /// Its "more" menu is open.
     menu_open: bool = false,
     /// Its folder's path was just copied.
@@ -3493,6 +3495,7 @@ fn projectPage(i: usize) project.State {
         .advanced = pt.advanced,
         .move = pt.move,
         .apps_loading = pt.apps_loading,
+        .apps_unread = pt.apps_unread,
         .app_thumbs = app_thumbs,
         .space = if (pt.space.len > 0) pt.space else spaceOf(pt.live),
         .apps = pt.apps,
@@ -3608,7 +3611,8 @@ const RemoteJob = struct {
     /// Cloud's one-time sign-on token, when the job signs in first; empty when it need not.
     sign_on: []const u8,
     arena: std.heap.ArenaAllocator,
-    apps: []const project.App = &.{},
+    /// Null when they could not be read.
+    apps: ?[]const project.App = null,
     /// No device token for the project, and none asked for yet.
     needs_sign_in: bool = false,
     ok: bool = false,
@@ -3687,8 +3691,14 @@ const RemoteJob = struct {
             .apps => {
                 const pt = remoteTab(self.live) orelse return;
                 const a = pt.arena.allocator();
-                const copy = a.alloc(project.App, self.apps.len) catch return;
-                for (self.apps, copy) |app, *to| to.* = .{
+                pt.apps_loading = false;
+                const read = self.apps orelse {
+                    pt.apps_unread = pt.folder.len == 0;
+                    return;
+                };
+                pt.apps_unread = false;
+                const copy = a.alloc(project.App, read.len) catch return;
+                for (read, copy) |app, *to| to.* = .{
                     .name = a.dupe(u8, app.name) catch "",
                     .label = a.dupe(u8, app.label) catch "",
                     .address = a.dupe(u8, app.address) catch "",
@@ -3739,7 +3749,10 @@ fn remoteSignedOn(signed: @import("cloud.zig").SignedOn) void {
         if (signed.problem == null and signed.token.len > 0) {
             startRemote(waiting.kind, waiting.live, signed.token);
         } else {
-            if (remoteTab(waiting.live)) |pt| pt.apps_loading = false;
+            if (remoteTab(waiting.live)) |pt| {
+                pt.apps_loading = false;
+                pt.apps_unread = pt.folder.len == 0;
+            }
             if (waiting.kind == .clone) moveEnded(waiting.live, .down, translated("Sign-in failed"));
         }
     }
