@@ -3148,8 +3148,21 @@ fn deployAddressValid(typed: []const u8) bool {
     return true;
 }
 
+/// The address the last Share on Cloud went to, by its site: Try again sends the site there,
+/// into the project that deploy left arriving.
+var last_share: ?struct {
+    site: []u8,
+    slug: []u8,
+} = null;
+
 fn startDeploy() void {
     if (sheet_busy != null or !deployAddressValid(address_field.value())) return;
+    shareAs(null);
+}
+
+/// Share on Cloud for `deploy_site`, at `exact` when given (Try again), else at the address
+/// typed with its six characters.
+fn shareAs(exact: ?[]const u8) void {
     if (deploy_job != null) {
         sheet_error = translated("Another site is going up now. Try again once it is live.");
         return redrawAll();
@@ -3183,7 +3196,18 @@ fn startDeploy() void {
     var made: [64]u8 = undefined;
     const typed = address_field.value();
     const base_slug = if (typed.len > 0) typed else slugify(&made, deploy_site);
-    job.slug = std.fmt.allocPrint(a, "{s}-{s}", .{ base_slug, &new_suffix }) catch return;
+    job.slug = if (exact) |given|
+        a.dupe(u8, given) catch return
+    else
+        std.fmt.allocPrint(a, "{s}-{s}", .{ base_slug, &new_suffix }) catch return;
+    if (last_share) |old| {
+        gpa.free(old.site);
+        gpa.free(old.slug);
+    }
+    last_share = .{
+        .site = gpa.dupe(u8, deploy_site) catch return,
+        .slug = gpa.dupe(u8, job.slug) catch return,
+    };
     job.start() catch return;
     deploy_job = job;
     // The address is chosen: the steps show on the site's dashboard.
@@ -3193,6 +3217,17 @@ fn startDeploy() void {
         .direction = .up,
         .phase = .packing,
     });
+}
+
+/// Try again for a Share that stopped: the same address, into the project it left arriving;
+/// the sheet again when this run never chose one.
+fn retryShare(site: []const u8) void {
+    const last = last_share orelse return deploy(site);
+    if (!std.mem.eql(u8, last.site, site)) return deploy(site);
+    const chosen = gpa.dupe(u8, site) catch return;
+    if (deploy_site.len > 0) gpa.free(deploy_site);
+    deploy_site = chosen;
+    shareAs(last.slug);
 }
 
 /// A move's step from the command: its project's dashboard draws it. A deploy names its
@@ -3489,7 +3524,7 @@ fn clickProject(i: usize, target: project.Target) void {
         },
         .retry => if (pt.move) |m| {
             pt.move = null;
-            if (m.direction == .up) deploy(pt.folder) else startClone(pt);
+            if (m.direction == .up) retryShare(pt.folder) else startClone(pt);
         },
         .callout => if (pt.live.len == 0) openUpgrade(pt.folder) else if (syncing.reviewOf(pt.folder) != null) openReview(pt.folder, pt.live) else syncing.send(pt.folder),
         .rare => |r| switch (r) {
