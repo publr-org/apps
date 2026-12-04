@@ -79,9 +79,14 @@ fn call(
         .token = token,
     }) catch return null;
     if (reply.status != .ok or reply.body.len > reply_bytes_max) return null;
-    return std.json.parseFromSliceLeaky(Out, arena, reply.body, .{
+    // `/api/<operation>` answers `{ "result": <its answer>, "meta": … }`.
+    const Envelope = struct {
+        result: Out,
+    };
+    const answered = std.json.parseFromSliceLeaky(Envelope, arena, reply.body, .{
         .ignore_unknown_fields = true,
-    }) catch null;
+    }) catch return null;
+    return answered.result;
 }
 
 /// The last line of `text` with something on it: what a failed command said last.

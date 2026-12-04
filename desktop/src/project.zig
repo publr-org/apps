@@ -52,6 +52,10 @@ pub const Rare = enum {
     make_compatible,
     dashboard,
     remove,
+    /// A self-hosted site's address, to the clipboard.
+    copy_address,
+    /// A self-hosted site: this computer signed out there, the site forgotten here.
+    sign_out,
 
     fn label(r: Rare) []const u8 {
         return switch (r) {
@@ -63,6 +67,8 @@ pub const Rare = enum {
             .make_compatible => translated("Convert to regular build\u{2026}"),
             .dashboard => translated("Open in Cloud dashboard"),
             .remove => translated("Remove from this Mac"),
+            .copy_address => translated("Copy address"),
+            .sign_out => translated("Sign out"),
         };
     }
 
@@ -76,6 +82,8 @@ pub const Rare = enum {
             .make_compatible => icons.sync,
             .dashboard => icons.globe,
             .remove => icons.trash,
+            .copy_address => icons.copy,
+            .sign_out => icons.logout,
         };
     }
 };
@@ -220,7 +228,7 @@ fn adminRect(s: State, u: *ui.Ui) ui.Rect {
 }
 
 fn siteLabel(s: State) []const u8 {
-    return if (s.kind == .local) translated("View site") else translated("View live site");
+    return if (s.kind == .local or s.kind == .server) translated("View site") else translated("View live site");
 }
 
 fn siteRect(s: State, u: *ui.Ui) ui.Rect {
@@ -406,11 +414,11 @@ fn details(s: State, out: *[5]Detail) []const Detail {
     };
     n += 1;
     out[n] = .{
-        .label = if (s.kind == .local) translated("Address") else translated("Live address"),
+        .label = if (s.kind == .local or s.kind == .server) translated("Address") else translated("Live address"),
         .value = hostOf(s.address),
     };
     n += 1;
-    if (s.kind != .local) {
+    if (s.kind == .cloud or s.kind == .both) {
         out[n] = .{
             .label = translated("Cloud space"),
             .value = if (s.space.len > 0) s.space else "\u{2014}",
@@ -547,6 +555,12 @@ pub fn maxScroll(s: State) f32 {
 
 fn rareList(s: State, out: *[7]Rare) []const Rare {
     var n: usize = 0;
+    // A self-hosted site is its owner's: Desktop lists it and opens it, nothing more.
+    if (s.kind == .server) {
+        out[0] = .copy_address;
+        out[1] = .sign_out;
+        return out[0..2];
+    }
     if (!moveRunning(s)) {
         out[n] = .rename;
         n += 1;

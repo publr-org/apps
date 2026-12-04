@@ -110,7 +110,10 @@ const Tab = struct {
 const ProjectTab = struct {
     arena: std.heap.ArenaAllocator,
     folder: []const u8 = "",
+    /// Its address elsewhere: on Cloud, or on its owner's server (`server`).
     live: []const u8 = "",
+    /// A self-hosted site: opened in the browser at its own address, never through Cloud.
+    server: bool = false,
     space: []const u8 = "",
     apps: []const project.App = &.{},
     /// Its "more" menu is open.
@@ -1356,7 +1359,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
             } else switch (r) {
                 .local => |name| openLocal(name),
                 .cloud => |c| openProject(c.space, c.project),
-                .server => |k| actServer(k, Action.open_admin),
+                .server => |k| openServerTab(k),
             }
         },
         .item_menu => |i| menu = .{
@@ -1992,6 +1995,10 @@ fn addServers(a: std.mem.Allocator) void {
 fn serverMenu() []const home.MenuItem {
     const list = [_]home.MenuItem{
         .{
+            .title = translated("Open"),
+            .tag = Action.open,
+        },
+        .{
             .title = translated("Open admin"),
             .tag = Action.open_admin,
         },
@@ -2020,12 +2027,23 @@ fn actServer(i: usize, tag: u32) void {
     const address = servers.list.items[i];
     var buf: [1024]u8 = undefined;
     switch (tag) {
+        Action.open => openServerTab(i),
         Action.open_admin => openServerAdmin(address),
         Action.view_site => platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{address}, 0) catch return),
         Action.copy_address => platform.setClipboardText(address),
         Action.sign_out_server => servers.remove(address),
         else => {},
     }
+    redrawAll();
+}
+
+/// A self-hosted site's dashboard, in its tab: its address, its apps (read with this
+/// computer's device token), Open admin and View site in the browser.
+fn openServerTab(i: usize) void {
+    if (i >= servers.list.items.len) return;
+    const address = servers.list.items[i];
+    openProjectTab(servers_module.hostOf(address), "", address, "");
+    if (projectTabOf("", address)) |k| tabs.items[k].project.server = true;
     redrawAll();
 }
 
@@ -3412,7 +3430,7 @@ fn projectPage(i: usize) project.State {
     const pt = t.project;
     const size = window.size();
     const local = if (pt.folder.len > 0) sites.find(pt.folder) else null;
-    const kind: home.Kind = if (local != null and pt.live.len > 0) .both else if (local != null) .local else .cloud;
+    const kind: home.Kind = if (pt.server) .server else if (local != null and pt.live.len > 0) .both else if (local != null) .local else .cloud;
     var state: syncing.State = .checking;
     if (kind == .both) {
         var db: [512]u8 = undefined;
@@ -3447,8 +3465,7 @@ fn projectPage(i: usize) project.State {
             .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}),
             .local => if (local.?.running) translated("Running on this Mac") else translated("Stopped"),
             .cloud => translated("Live on Cloud"),
-            // A site on a server has no dashboard.
-            .server => unreachable,
+            .server => translated("Self hosted"),
         },
         .running = if (kind == .local) local.?.running else state != .failed,
         .changed = kind == .both and (state == .unsent or state == .waiting),
@@ -3512,7 +3529,7 @@ fn clickProject(i: usize, target: project.Target) void {
         .use_pin => choosePublr(pt.folder, true),
         .admin => {
             if (done) pt.move = null;
-            openInBrowserAt(pt.folder, pt.live, "/admin");
+            if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
         },
         .site, .address => {
             if (done) pt.move = null;
@@ -3545,6 +3562,13 @@ fn clickProject(i: usize, target: project.Target) void {
                 defer gpa.free(folder);
                 closeTab(i);
                 act(folder, Action.trash);
+            },
+            .copy_address => platform.setClipboardText(pt.live),
+            .sign_out => {
+                const address = gpa.dupe(u8, pt.live) catch return;
+                defer gpa.free(address);
+                closeTab(i);
+                servers.remove(address);
             },
         },
     }
@@ -3797,7 +3821,7 @@ fn onMenu(_: ?*anyopaque, tag: u32) void {
         // The project's admin, signed in, as its Open admin does.
         Tag.open_in_browser => if (active) |i| {
             const pt = tabs.items[i].project;
-            openInBrowserAt(pt.folder, pt.live, "/admin");
+            if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
         },
         Tag.home => showHome(),
         Tag.close_tab => if (active) |i| closeTab(i) else window.close(),
