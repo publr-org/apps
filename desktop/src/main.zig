@@ -2559,10 +2559,11 @@ fn startBuild() void {
     const kind = kind_list[kind_pick];
     const preset = kind_names[kind_pick];
     var pb: [256]u8 = undefined;
-    const path = if (kind.none or preset.len == 0)
-        "/admin"
+    var ab: [320]u8 = undefined;
+    const path = withAgents(if (kind.none or preset.len == 0)
+        "/admin/build"
     else
-        std.fmt.bufPrint(&pb, "/admin/build?kind={s}", .{preset}) catch "/admin";
+        std.fmt.bufPrint(&pb, "/admin/build?kind={s}", .{preset}) catch "/admin/build", &ab);
     build_problem = null;
     welcome_hover = .none;
     if (cloudOffered()) {
@@ -2593,6 +2594,26 @@ fn startBuild() void {
         build_problem = translated("The project could not be made.");
         redrawAll();
     };
+}
+
+/// `path` with the AI tools on this Mac that Desktop opens for the admin's Build
+/// (`agents=claude,codex`): a project's agents are no devices of its own, so Build learns
+/// them from the link Desktop opens it with, and keeps them in that browser. `path` itself
+/// when it is no page of the admin, already says them, or no tool is here.
+fn withAgents(path: []const u8, buf: []u8) []const u8 {
+    if (!std.mem.startsWith(u8, path, "/admin")) return path;
+    if (std.mem.indexOf(u8, path, "agents=") != null) return path;
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll(path) catch return path;
+    var any = false;
+    for ([_]ai_tools.Tool{ .claude, .codex, .cursor }) |tool| {
+        if (tools.status[@backingInt(tool)] == .missing) continue;
+        const lead = if (any) "," else if (std.mem.indexOfScalar(u8, path, '?') == null) "?agents=" else "&agents=";
+        w.writeAll(lead) catch return path;
+        w.writeAll(@tagName(tool)) catch return path;
+        any = true;
+    }
+    return if (any) w.buffered() else path;
 }
 
 /// Where the Cloud project made by Create project opens, signed in: `/admin/build?kind=…`.
@@ -4271,7 +4292,9 @@ fn openInBrowser(t: Tab) void {
 /// The tab's site at `path` (`/`, `/admin`) in the browser, signed in: through the command's
 /// link on this Mac, Cloud's one-time sign-on for a project there. `address` is what opens
 /// when Desktop is not signed in to Cloud (empty: the live site at `path`).
-fn openPathInBrowser(t: Tab, path: []const u8, address: []const u8) void {
+fn openPathInBrowser(t: Tab, page: []const u8, address: []const u8) void {
+    var ab: [4096]u8 = undefined;
+    const path = withAgents(page, &ab);
     const pt = t.project orelse return sites.openInBrowser(t.name, path);
     if (pt.live.len == 0) return sites.openInBrowser(if (pt.folder.len > 0) pt.folder else t.name, path);
     if (cloud.token == null) {
