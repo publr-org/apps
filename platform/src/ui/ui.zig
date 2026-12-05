@@ -12,6 +12,8 @@ const Pixmap = engine.pixmap.Pixmap;
 
 pub const Blit = @import("blit.zig").Blit;
 pub const TextField = @import("field.zig").TextField;
+pub const TextArea = @import("field.zig").TextArea;
+pub const AreaLook = @import("field.zig").AreaLook;
 const svg = @import("svg.zig");
 /// PublrEngine's GPU frame drawn with WebGPU: what `draw` uses, and PublrDesign's canvas.
 pub const host = @import("host.zig");
@@ -74,6 +76,8 @@ pub const TextStyle = struct {
     tracking: f32 = 0,
     /// Set in capitals (the source text unchanged).
     upper: bool = false,
+    /// Where the lines sit in the box: centred, or from its top.
+    valign: m.TextVAlign = .center,
 };
 
 fn modelStyle(style: TextStyle) m.TextStyle {
@@ -116,6 +120,8 @@ pub const Ui = struct {
     /// The GPU path, once `attachGpu` gave it a device (none in a browser).
     gpu: if (platform.web) void else ?*draw_mod.Gpu = if (platform.web) {} else null,
     next_id: u32 = 0,
+    /// The blinking caret's off half: fields draw no caret while it is set.
+    caret_off: bool = false,
 
     /// A UI on the heap (the GPU path points into it, so it must not move).
     pub fn create(gpa: std.mem.Allocator) !*Ui {
@@ -303,7 +309,7 @@ pub const Ui = struct {
             .text = try self.frame.allocator().dupe(u8, s),
             .style = modelStyle(style),
             .@"align" = style.@"align",
-            .valign = .center,
+            .valign = style.valign,
             .truncation = if (style.truncate) .ending else .none,
             .max_lines = if (style.truncate) 1 else null,
         };

@@ -190,6 +190,8 @@ pub const BundleOptions = struct {
     min_macos: []const u8 = "15.0",
     /// The app's icon, an `.icns` file; the system's blank one when null.
     icon: ?std.Build.LazyPath = null,
+    /// URL schemes the app opens (`publr` for `publr://…` links), handed to `onOpenUrl`.
+    url_schemes: []const []const u8 = &.{},
 };
 
 /// A macOS `.app` around `exe`, installed to `zig-out/<name>.app`: Info.plist, the
@@ -231,7 +233,7 @@ pub fn addAppBundle(
         \\      </dict>
         \\    </dict>
         \\  </dict>
-        \\{[icon]s}</dict>
+        \\{[icon]s}{[schemes]s}</dict>
         \\</plist>
         \\
     , .{
@@ -244,6 +246,7 @@ pub fn addAppBundle(
             "  <key>CFBundleIconFile</key><string>AppIcon</string>\n"
         else
             "",
+        .schemes = url_types(b, id, options.url_schemes),
     }));
     const app_dir = b.fmt("{s}.app/Contents", .{name});
     const install_plist = b.addInstallFile(plist, b.fmt("{s}/Info.plist", .{app_dir}));
@@ -265,6 +268,20 @@ pub fn addAppBundle(
     }
 
     return step;
+}
+
+/// The Info.plist entry that makes the app the one macOS opens `schemes` links with.
+fn url_types(b: *std.Build, id: []const u8, schemes: []const []const u8) []const u8 {
+    if (schemes.len == 0) return "";
+    var list: std.ArrayList(u8) = .empty;
+    for (schemes) |scheme| list.appendSlice(b.allocator, b.fmt("<string>{s}</string>", .{scheme})) catch @panic("OOM");
+    return b.fmt(
+        \\  <key>CFBundleURLTypes</key><array><dict>
+        \\    <key>CFBundleURLName</key><string>{s}</string>
+        \\    <key>CFBundleURLSchemes</key><array>{s}</array>
+        \\  </dict></array>
+        \\
+    , .{ id, list.items });
 }
 
 /// A Mac build for a minimum macOS other than this Mac's own is not native to Zig, which then

@@ -224,7 +224,7 @@ pub const TextField = struct {
         }
         const caret_h = look.size * 1.35;
         const caret_y = inner.y + (inner.h - caret_h) / 2;
-        if (focused and (from == to or self.marked.items.len > 0)) try u.rect(.{
+        if (focused and !u.caret_off and (from == to or self.marked.items.len > 0)) try u.rect(.{
             .x = x0 + caret_x,
             .y = caret_y,
             .w = 1,
@@ -232,6 +232,122 @@ pub const TextField = struct {
         }, look.caret, 0);
         try u.endClip();
         if (focused) if (window) |w| w.setTextCaret(x0 + caret_x, caret_y, caret_h);
+    }
+};
+
+/// The most lines a wrapped field lays out.
+const area_lines_max = 64;
+
+/// Where each line of `s` starts when wrapped to `width`: at word gaps, inside a word only
+/// when it is wider than a line. The first is 0; at most `area_lines_max`.
+fn wrapLines(u: *ui.Ui, s: []const u8, style: ui.TextStyle, width: f32, starts: *[area_lines_max]usize) usize {
+    starts[0] = 0;
+    var count: usize = 1;
+    var start: usize = 0;
+    var gap: ?usize = null;
+    var i: usize = 0;
+    while (i < s.len and count < area_lines_max) {
+        const next = nextChar(s, i);
+        if (s[i] == ' ') gap = next;
+        if (next > start + 1 and u.measure(s[start..next], style) > width) {
+            // Back to the last gap on this line, else break the word here.
+            const at = if (gap) |g| (if (g > start) g else i) else i;
+            starts[count] = at;
+            count += 1;
+            start = at;
+            gap = null;
+            i = at;
+            continue;
+        }
+        i = next;
+    }
+    return count;
+}
+
+/// The line `at` is on.
+fn lineOf(starts: []const usize, at: usize) usize {
+    var line: usize = 0;
+    while (line + 1 < starts.len and starts[line + 1] <= at) line += 1;
+    return line;
+}
+
+pub const AreaLook = struct {
+    text: ui.Color,
+    placeholder: ui.Color,
+    selection: ui.Color,
+    caret: ui.Color,
+    size: f32,
+};
+
+pub const TextArea = struct {
+    /// Draws `field`'s text wrapped over lines in `r`, with no box of its own: the caret and
+    /// selection when it has focus, scrolled down to keep the caret's line in view.
+    pub fn draw(field: *TextField, u: *ui.Ui, r: ui.Rect, look: AreaLook, focused: bool, placeholder: []const u8, window: ?*platform.Window) !void {
+        const style: ui.TextStyle = .{
+            .size = look.size,
+            .color = look.text,
+            .truncate = false,
+        };
+        const line_h = look.size * 1.5;
+        var shown: std.ArrayList(u8) = .empty;
+        defer shown.deinit(field.gpa);
+        try shown.appendSlice(field.gpa, field.text.items[0..field.caret]);
+        try shown.appendSlice(field.gpa, field.marked.items);
+        try shown.appendSlice(field.gpa, field.text.items[field.caret..]);
+        const caret_at = field.caret + field.marked.items.len;
+
+        var starts: [area_lines_max]usize = undefined;
+        const count = wrapLines(u, shown.items, style, r.w, &starts);
+        const lines = starts[0..count];
+        const caret_line = lineOf(lines, caret_at);
+        // Keep the caret's line in view: `offset` is how far the lines are scrolled up.
+        const caret_top = @as(f32, @floatFromInt(caret_line)) * line_h;
+        if (caret_top + line_h - field.offset > r.h) field.offset = caret_top + line_h - r.h;
+        if (caret_top - field.offset < 0) field.offset = caret_top;
+
+        try u.beginClip(r);
+        if (shown.items.len == 0 and placeholder.len > 0) try u.text(.{
+            .x = r.x,
+            .y = r.y,
+            .w = r.w,
+            .h = r.h,
+        }, placeholder, .{
+            .size = look.size,
+            .color = look.placeholder,
+            .truncate = false,
+            .valign = .top,
+        });
+        const from, const to = field.selection();
+        for (lines, 0..) |start, n| {
+            const end = if (n + 1 < count) lines[n + 1] else shown.items.len;
+            const y = r.y + @as(f32, @floatFromInt(n)) * line_h - field.offset;
+            if (focused and from != to and field.marked.items.len == 0 and to > start and from < end) {
+                const a = u.measure(shown.items[start..@max(start, from)], style);
+                const b = u.measure(shown.items[start..@min(end, to)], style);
+                try u.rect(.{
+                    .x = r.x + a,
+                    .y = y,
+                    .w = b - a,
+                    .h = line_h,
+                }, look.selection, 0);
+            }
+            try u.text(.{
+                .x = r.x,
+                .y = y,
+                .w = r.w + 4,
+                .h = line_h,
+            }, std.mem.trimEnd(u8, shown.items[start..end], " "), style);
+        }
+        const caret_x = r.x + u.measure(shown.items[lines[caret_line]..caret_at], style);
+        const caret_y = r.y + caret_top - field.offset + (line_h - look.size * 1.35) / 2;
+        if (focused and !u.caret_off and (from == to or field.marked.items.len > 0)) try u.rect(.{
+            .x = caret_x,
+            .y = caret_y,
+            .w = 1,
+            .h = look.size * 1.35,
+        }, look.caret, 0);
+        try u.endClip();
+        if (focused) if (window) |w| w.setTextCaret(caret_x, caret_y, look.size * 1.35);
     }
 };
 

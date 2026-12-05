@@ -25,6 +25,8 @@ const settings = @import("settings.zig");
 const command_line = @import("command_line.zig");
 const welcome = @import("welcome.zig");
 const handoff = @import("handoff.zig");
+const terminal_bridge = @import("bridge/server.zig");
+const links = @import("links.zig");
 const ai_tools = @import("ai_tools.zig");
 const i18n = @import("i18n.zig");
 const apps_edit = @import("apps_edit.zig");
@@ -200,6 +202,8 @@ var open_sheet: ?enum {
     rename,
     /// Update, or Make Cloud compatible: a site moved to the Publr Cloud runs.
     upgrade,
+    /// A plain message and Close (`notice_title`, `notice_text`): why a link did nothing.
+    notice,
     /// Add site: a site on a server, by its address.
     add_server,
 } = null;
@@ -311,7 +315,13 @@ pub fn main(init: std.process.Init) !void {
     support_dir = try std.fs.path.join(gpa, &.{ home_dir, "Library/Application Support/Publr Desktop" });
     Io.Dir.cwd().createDirPath(io, support_dir) catch {};
     loadAppLanguage();
+    loadTerminal();
     platform.spawn(command_line.ensure, .{ gpa, io, env }) catch {};
+    // The Publr extension's side-panel terminal: a shell on this Mac, ended as Desktop quits.
+    // `DESKTOP_BRIDGE_PORT`: another port (tests, beside a Desktop that has 7342).
+    terminal_bridge.start(gpa, io, env, support_dir, .{
+        .port = bridgePort(env),
+    });
 
     platform.init(app_name);
     platform.onMenu(null, onMenu);
@@ -342,7 +352,6 @@ pub fn main(init: std.process.Init) !void {
     address_field = .init(gpa);
     server_field = .init(gpa);
     admin_field = .init(gpa);
-    prompt_field = .init(gpa);
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
     var servers_path: [1024]u8 = undefined;
@@ -477,6 +486,8 @@ pub fn main(init: std.process.Init) !void {
     };
     if (env.get("DESKTOP_SIGN_IN") != null and cloud.status == .signed_out) cloud.signIn();
     welcomeIfNew();
+    // `publr://` links: the one that opened Desktop, and each after.
+    platform.onOpenUrl(onOpenUrl);
     if (self_test) std.debug.print("desktop: window {d}, {d} sites, {d} tabs\n", .{ window.number(), sites.list.items.len, tabs.items.len });
     platform.run();
 }
@@ -1247,11 +1258,37 @@ fn siteMenu(name: []const u8) []const home.MenuItem {
 
 // Events.
 
+/// When the last key or click reached a field, by the wall clock: the caret stays on after it.
+var typed_ms: i64 = 0;
+/// How long the caret is on, then off, while a field takes typing.
+const blink_ms: i64 = 530;
+
+/// The caret blinks while a field takes typing, steady for a moment after each key or click.
+fn blink(win: *platform.Window, event: platform.Event) void {
+    const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    switch (event) {
+        .text, .text_command, .mouse_down => {
+            typed_ms = now;
+            u.caret_off = false;
+        },
+        .frame => if (win.text_input) {
+            const off = @mod(@divFloor(now - typed_ms, blink_ms), 2) == 1;
+            if (off != u.caret_off) {
+                u.caret_off = off;
+                redrawAll();
+            }
+        },
+        else => {},
+    }
+}
+
 fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
+    blink(win, event);
     // Back from installing a tool, or from Cursor's own Install.
     if (event == .focus) focused = event.focus;
     if (event == .focus and event.focus) {
         tools.check();
+        freshenSites();
         checkThumbs();
         redrawAll();
     }
@@ -1853,6 +1890,20 @@ fn appThumbName(buf: []u8, folder: []const u8, app: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "app-{s}-{s}", .{ folder, app }) catch "";
 }
 
+/// When freshenSites last read the sites again, in seconds.
+var freshened_at: i64 = 0;
+
+/// Back in Desktop: the sites read again, since an agent or the `publr` command may have
+/// started or stopped one meanwhile. At most once in 20 seconds; `checkThumbs` then takes
+/// the pictures of those that changed.
+fn freshenSites() void {
+    if (!thumbs_ready) return;
+    const now = Io.Clock.real.now(io).toSeconds();
+    if (now - freshened_at < 20) return;
+    freshened_at = now;
+    refreshSites();
+}
+
 /// Each app's picture: the one kept from before at once, a new one taken off screen.
 fn takeAppThumbs(folder: []const u8, apps: []const project.App) void {
     var names: [32][]const u8 = undefined;
@@ -1927,8 +1978,11 @@ fn adminBaseOf(a: std.mem.Allocator, live: []const u8) ?[]const u8 {
 /// `path` of a project (`/admin`, a review's page) in the browser, signed in: a site on this
 /// Mac (`folder`, its name) through the command's one-time link, a project on Cloud (`live`,
 /// its address; Cloud's when it has both) through Cloud's sign-on landing on `path`. Signed
-/// out of Cloud, the page itself, where the admin's own sign-in asks.
-fn openInBrowserAt(folder: []const u8, live: []const u8, path: []const u8) void {
+/// out of Cloud, the page itself, where the admin's own sign-in asks. A page of the admin
+/// names the AI tools on this Mac (`withAgents`).
+fn openInBrowserAt(folder: []const u8, live: []const u8, page: []const u8) void {
+    var ab: [4096]u8 = undefined;
+    const path = withAgents(page, &ab);
     if (live.len == 0) {
         if (folder.len > 0) openLocalInBrowser(folder, path);
         return;
@@ -1960,8 +2014,11 @@ fn browserSignedOn(signed: @import("cloud.zig").SignedOn) void {
 }
 
 /// A site on this Mac at `path` in the browser, through the command's one-time link made off
-/// the main thread: its server starts first when it is stopped.
-fn openLocalInBrowser(name: []const u8, path: []const u8) void {
+/// the main thread: its server starts first when it is stopped. A page of the admin names the
+/// AI tools on this Mac (`withAgents`).
+fn openLocalInBrowser(name: []const u8, page: []const u8) void {
+    var ab: [4096]u8 = undefined;
+    const path = withAgents(if (page.len > 0) page else "/admin", &ab);
     const job = gpa.create(BrowserLink) catch return;
     job.* = .{
         .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
@@ -2192,8 +2249,9 @@ fn openServerTab(i: usize) void {
 /// The site's admin in the browser, at its own address: the browser keeps its own sign-in
 /// there (the site's login, or whatever stands in front of it).
 fn openServerAdmin(address: []const u8) void {
+    var ab: [512]u8 = undefined;
     var buf: [1024]u8 = undefined;
-    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}/admin", .{std.mem.trimEnd(u8, address, "/")}, 0) catch return);
+    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ std.mem.trimEnd(u8, address, "/"), withAgents("/admin", &ab) }, 0) catch return);
 }
 
 fn openAddServer() void {
@@ -2445,16 +2503,18 @@ var tool_rows: [ai_tools.all.len]ai_tools.Row = undefined;
 var welcome_hover: welcome.Target = .none;
 var welcome_step: welcome.Step = .start;
 var welcome_choice: ?welcome.Choice = null;
-/// The welcome's last step: what to build, the tool it goes to, and how Build stands.
-var prompt_field: ui.TextField = undefined;
-var builder: ?ai_tools.Tool = null;
-var builder_list: [handoff.tools.len]ai_tools.Tool = undefined;
+/// The welcome's last step: the project is being made (its words), or why it was not.
 var building: ?[]const u8 = null;
 var build_problem: ?[]const u8 = null;
+/// The kinds of app the step offers, Publr's presets then no app, loaded once; each preset's
+/// name beside it, empty for no app.
+var kind_list: [welcome.kinds_max]welcome.Kind = undefined;
+var kind_names: [welcome.kinds_max][]const u8 = undefined;
+var kind_count: usize = 0;
+var kind_pick: usize = 0;
+var kinds_loading: bool = false;
+var kinds_problem: ?[]const u8 = null;
 
-fn builders() []const ai_tools.Tool {
-    return tools.connected(&handoff.tools, &builder_list);
-}
 /// Where accounts are explained, for the welcome and the email sheet.
 const accounts_docs = "https://publr.app/docs/account";
 const ai_docs = "https://publr.app/docs/build-with-ai";
@@ -2469,11 +2529,14 @@ fn welcomeState() welcome.State {
         .email = &admin_field,
         .problem = adminProblem(admin_field.value()),
         .tools = tools.rows(&tool_rows),
+        .terminals = terminal_found,
+        .terminal = chosenTerminal(),
+        .terminal_recommended = terminal_recommended,
         .signing_in = cloud.status == .signing_in,
         .cloud_problem = if (cloud.status == .signed_out) cloud.problem else null,
-        .prompt = &prompt_field,
-        .builders = builders(),
-        .builder = builder,
+        .kinds = kind_list[0..kind_count],
+        .kind = kind_pick,
+        .kinds_problem = kinds_problem,
         .building = building,
         .build_problem = build_problem,
         .hover = welcome_hover,
@@ -2481,7 +2544,7 @@ fn welcomeState() welcome.State {
 }
 
 fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
-    const typing = (welcome_step == .email or welcome_step == .build) and building == null;
+    const typing = welcome_step == .email;
     switch (event) {
         .mouse_move => |m| {
             const h = welcome.hit(welcomeState(), u, m.x, m.y);
@@ -2489,7 +2552,7 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 welcome_hover = h;
                 win.setCursor(switch (h) {
                     .none => .arrow,
-                    .field, .prompt => .text,
+                    .field => .text,
                     else => .pointer,
                 });
                 redrawAll();
@@ -2506,12 +2569,19 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 if (building == null) closeSheet();
             } else platform.openInBrowser(if (welcome_step == .tools) ai_docs else accounts_docs),
             .tool_claude, .tool_codex, .tool_cursor, .tool_vscode, .tool_other => |h| {
-                if (welcome_step == .build) {
-                    builder = welcome.toolOf(h);
-                } else tools.connect(welcome.toolOf(h).?);
+                tools.connect(welcome.toolOf(h).?);
                 redrawAll();
             },
-            .field, .prompt, .none => {},
+            .terminal_0, .terminal_1, .terminal_2, .terminal_3, .terminal_4 => |h| {
+                const i = welcome.terminalOf(h).?;
+                if (i < terminal_found.len) chooseTerminal(terminal_found[i]);
+            },
+            .kind_0, .kind_1, .kind_2, .kind_3, .kind_4, .kind_5 => |h| {
+                kind_pick = welcome.kindOf(h).?;
+                build_problem = null;
+                redrawAll();
+            },
+            .field, .none => {},
         },
         .text_command => |c| switch (c) {
             .enter => if (welcome_step == .start) primaryAction() else nextWelcome(),
@@ -2522,9 +2592,9 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 .tools => closeSheet(),
                 .build => if (building == null) closeSheet(),
             },
-            else => if (typing and welcomeField().handle(event)) welcomeTyped(),
+            else => if (typing and admin_field.handle(event)) redrawAll(),
         },
-        .text => if (typing and welcomeField().handle(event)) welcomeTyped(),
+        .text => if (typing and admin_field.handle(event)) redrawAll(),
         else => {},
     }
 }
@@ -2534,21 +2604,8 @@ fn showWelcomeStep(step: welcome.Step) void {
     if (step == .tools) tools.check();
     welcome_step = step;
     welcome_hover = .none;
-    if (step == .build) {
-        const list = builders();
-        if (builder == null or std.mem.indexOfScalar(ai_tools.Tool, list, builder.?) == null)
-            builder = if (list.len > 0) list[0] else null;
-    }
-    window.setTextInput(step == .email or step == .build);
-    redrawAll();
-}
-
-fn welcomeField() *ui.TextField {
-    return if (welcome_step == .build) &prompt_field else &admin_field;
-}
-
-fn welcomeTyped() void {
-    build_problem = null;
+    if (step == .build) loadKinds();
+    window.setTextInput(step == .email);
     redrawAll();
 }
 
@@ -2565,18 +2622,38 @@ fn nextWelcome() void {
         .start => primaryAction(),
         .without_cloud => if (welcome_choice == .one_account) showWelcomeStep(.email) else showWelcomeStep(.tools),
         .email => if (sites.setDefaultAdmin(admin_field.value())) showWelcomeStep(.tools),
-        // Build only when a tool that takes a prompt is connected; otherwise the dashboard.
-        .tools => if (builders().len > 0) showWelcomeStep(.build) else closeSheet(),
+        // What the person is making comes next, with a tool connected or not.
+        .tools => showWelcomeStep(.build),
         .build => startBuild(),
     }
 }
 
-/// Build: a project named from the prompt, made off the main thread; then the prompt goes to
-/// the chosen tool in its folder and the project opens here.
+/// Create project: a project named after the kind, made where new projects go (on Cloud when
+/// signed in, else in the default folder on this Mac) and started; then its admin opens in
+/// the browser on Build with the kind in its box (no app: on the admin).
 fn startBuild() void {
     if (!welcome.ready(welcomeState())) return;
+    const kind = kind_list[kind_pick];
+    const preset = kind_names[kind_pick];
+    var pb: [256]u8 = undefined;
+    var ab: [320]u8 = undefined;
+    const path = withAgents(if (kind.none or preset.len == 0)
+        "/admin/build"
+    else
+        std.fmt.bufPrint(&pb, "/admin/build?kind={s}", .{preset}) catch "/admin/build", &ab);
+    build_problem = null;
+    welcome_hover = .none;
+    if (cloudOffered()) {
+        freshSuffix();
+        if (build_path.len > 0) gpa.free(build_path);
+        build_path = gpa.dupe(u8, path) catch "";
+        building = translated("Making the project\u{2026}");
+        redrawAll();
+        cloud.createProject(cloud.spaces[targetSpace()].slug, if (kind.none) translated("My project") else kind.label, "", &new_suffix, cloudBuildMade);
+        return;
+    }
     var buf: [64]u8 = undefined;
-    const name = buildName(std.mem.trim(u8, prompt_field.value(), " "), &buf) orelse {
+    const name = buildName(if (kind.none) "my-project" else kind.label, &buf) orelse {
         build_problem = translated("Couldn\u{2019}t find a free name for the project.");
         return redrawAll();
     };
@@ -2585,13 +2662,9 @@ fn startBuild() void {
     job.* = .{
         .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
         .admin = gpa.dupe(u8, defaultAccount()) catch return gpa.destroy(job),
-        .prompt = gpa.dupe(u8, std.mem.trim(u8, prompt_field.value(), " ")) catch return gpa.destroy(job),
-        .tool = builder.?,
+        .path = gpa.dupe(u8, path) catch return gpa.destroy(job),
     };
     building = translated("Making the project\u{2026}");
-    build_problem = null;
-    window.setTextInput(false);
-    welcome_hover = .none;
     redrawAll();
     platform.spawn(BuildJob.run, .{job}) catch {
         building = null;
@@ -2600,12 +2673,50 @@ fn startBuild() void {
     };
 }
 
-/// A free site name from the prompt: its words, then -2 to -9 when taken; "my-site" when the
-/// prompt has no words to use.
-fn buildName(prompt: []const u8, buf: []u8) ?[]const u8 {
-    var words: [32]u8 = undefined;
-    const base = handoff.nameFrom(prompt, &words);
-    const stem = if (base.len == 0) "my-site" else base;
+/// `path` with the AI tools on this Mac that Desktop opens for the admin's Build
+/// (`agents=claude,codex`): a project's agents are no devices of its own, so Build learns
+/// them from the link Desktop opens it with, and keeps them in that browser. `path` itself
+/// when it is no page of the admin, already says them, or no tool is here.
+fn withAgents(path: []const u8, buf: []u8) []const u8 {
+    if (!std.mem.startsWith(u8, path, "/admin")) return path;
+    if (std.mem.indexOf(u8, path, "agents=") != null) return path;
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll(path) catch return path;
+    var any = false;
+    for ([_]ai_tools.Tool{ .claude, .codex, .cursor }) |tool| {
+        if (tools.status[@backingInt(tool)] == .missing) continue;
+        const lead = if (any) "," else if (std.mem.indexOfScalar(u8, path, '?') == null) "?agents=" else "&agents=";
+        w.writeAll(lead) catch return path;
+        w.writeAll(@tagName(tool)) catch return path;
+        any = true;
+    }
+    return if (any) w.buffered() else path;
+}
+
+/// Where the Cloud project made by Create project opens, signed in: `/admin/build?kind=…`.
+var build_path: []u8 = "";
+
+fn cloudBuildMade(made: @import("cloud.zig").Made) void {
+    building = null;
+    if (made.problem) |pr| {
+        if (problem_text.len > 0) gpa.free(problem_text);
+        problem_text = gpa.dupe(u8, pr) catch "";
+        build_problem = problem_text;
+        return redrawAll();
+    }
+    closeSheet();
+    cloud.refresh();
+    if (sign_on_return) |old| gpa.free(old);
+    sign_on_return = gpa.dupe(u8, if (build_path.len > 0) build_path else "/admin") catch null;
+    cloud.signOnTo(syncing.slugOf(made.address), browserSignedOn);
+}
+
+/// A free site name from the kind's label ("Online store": `online-store`), then -2 to -9
+/// when taken; "my-project" when it has nothing to use.
+fn buildName(label: []const u8, buf: []u8) ?[]const u8 {
+    var words: [41]u8 = undefined;
+    const base = slugify(&words, label);
+    const stem = if (base.len == 0 or base.len > 30 or !std.ascii.isLower(base[0])) "my-project" else base;
     if (nameProblem(stem) == null) return std.fmt.bufPrint(buf, "{s}", .{stem}) catch null;
     var n: u8 = 2;
     while (n <= 9) : (n += 1) {
@@ -2615,15 +2726,17 @@ fn buildName(prompt: []const u8, buf: []u8) ?[]const u8 {
     return null;
 }
 
+/// A project on this Mac, made with no app (Build starts the kind's), started, and its admin
+/// opened in the browser at `path`, signed in: all off the main thread.
 const BuildJob = struct {
     name: []const u8,
     admin: []const u8,
-    prompt: []const u8,
-    tool: ai_tools.Tool,
-    ok: bool = false,
+    path: []const u8,
+    made: bool = false,
 
     fn run(self: *BuildJob) void {
-        self.ok = sites.make(self.name, self.admin);
+        self.made = sites.make(self.name, self.admin, .no_app, &.{}, "") != null;
+        if (self.made) sites.openInBrowser(self.name, self.path);
         platform.runOnMain(self, done);
     }
 
@@ -2632,29 +2745,72 @@ const BuildJob = struct {
         defer {
             gpa.free(self.name);
             gpa.free(self.admin);
-            gpa.free(self.prompt);
+            gpa.free(self.path);
             gpa.destroy(self);
         }
         building = null;
-        if (!self.ok) {
+        if (!self.made) {
             build_problem = translated("The project could not be made. Try again, or take the dashboard.");
-            window.setTextInput(true);
             return redrawAll();
         }
         refreshSites();
-        var cb: [1100]u8 = undefined;
-        const command = tools.commandPath(self.tool, &cb) orelse "";
-        const folder = sites.folderOf(self.name);
-        if (folder.len == 0 or !handoff.start(gpa, io, env_map, self.tool, command, folder, self.prompt)) {
-            // The prompt is not lost: it waits on the clipboard for the person to paste.
-            std.debug.print("desktop: could not start {s} in {s}\n", .{ self.tool.name(), folder });
-            platform.setClipboardText(self.prompt);
-        }
-        prompt_field.set("");
         closeSheet();
         view = .local;
-        openLocal(self.name);
         if (sites.find(self.name)) |s| thumbs.take(s.name, s.address);
+        redrawAll();
+    }
+};
+
+/// The kinds of app the welcome offers, read once from Publr off the main thread; no app
+/// always last.
+fn loadKinds() void {
+    if (kind_count > 0 or kinds_loading) return;
+    kinds_loading = true;
+    kinds_problem = null;
+    const job = gpa.create(KindsJob) catch return;
+    job.* = .{};
+    platform.spawn(KindsJob.run, .{job}) catch {
+        gpa.destroy(job);
+        kinds_loading = false;
+    };
+}
+
+const KindsJob = struct {
+    found: ?[]sites_module.Preset = null,
+
+    fn run(self: *KindsJob) void {
+        self.found = sites.presets();
+        platform.runOnMain(self, done);
+    }
+
+    fn done(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *KindsJob = @ptrCast(@alignCast(ctx));
+        defer gpa.destroy(self);
+        kinds_loading = false;
+        const found = self.found orelse {
+            kinds_problem = translated("This Publr has no kinds of app to offer. Update Publr, or take the dashboard.");
+            return redrawAll();
+        };
+        defer gpa.free(found);
+        var count: usize = 0;
+        for (found) |preset| {
+            if (count == welcome.kinds_max - 1) break;
+            kind_list[count] = .{
+                .label = preset.label,
+                .description = preset.description,
+            };
+            kind_names[count] = preset.name;
+            count += 1;
+        }
+        kind_list[count] = .{
+            .label = translated("No app"),
+            .description = translated("The admin and its data alone, for a backend or an internal tool"),
+            .none = true,
+        };
+        kind_names[count] = "";
+        kind_count = count + 1;
+        kind_pick = 0;
+        redrawAll();
     }
 };
 
@@ -2745,6 +2901,7 @@ fn sheetState(fields: *[2]sheet.Field) sheet.State {
     if (open_sheet == .rename) return renameState(fields);
     if (open_sheet == .deploy) return deployState(fields);
     if (open_sheet == .upgrade) return upgradeState();
+    if (open_sheet == .notice) return noticeState();
     if (open_sheet == .add_server) return addServerState(fields);
     var state = if (new_where == .cloud and cloudOffered()) projectState(fields) else localState(fields);
     if (cloudOffered()) state.choice = .{
@@ -2866,7 +3023,7 @@ fn sheetField() *ui.TextField {
 
 /// The sheet takes typing (the welcome sheet has no field).
 fn sheetTypes() bool {
-    return open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and sheet_busy == null and !(open_sheet == .add_server and servers.adding != null);
+    return open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and open_sheet != .notice and sheet_busy == null and !(open_sheet == .add_server and servers.adding != null);
 }
 
 fn fieldChanged() void {
@@ -2899,6 +3056,7 @@ fn primaryAction() void {
         },
         .deploy => startDeploy(),
         .upgrade => startUpgrade(),
+        .notice => closeSheet(),
         .add_server => servers.add(server_field.value()),
     }
 }
@@ -3522,7 +3680,7 @@ const NewSite = struct {
     ok: bool = false,
 
     fn run(self: *NewSite) void {
-        self.ok = sites.make(self.name, self.admin);
+        self.ok = sites.make(self.name, self.admin, .starter, &.{}, "") != null;
         platform.runOnMain(self, done);
     }
 
@@ -3841,9 +3999,10 @@ fn startAll() void {
     redrawAll();
 }
 
-/// The sites Desktop started, stopped as it quits.
+/// The sites Desktop started, stopped as it quits, and the terminal bridge's shells ended.
 fn stopStartedHere() void {
     sites.stopStarted();
+    terminal_bridge.stop();
 }
 
 // A project elsewhere: its apps listed, or the project cloned here, off the main thread.
@@ -4043,11 +4202,11 @@ fn workOn(pt: *ProjectTab) void {
     startClone(pt);
 }
 
-/// The agent Work on it hands a copy to: the one the welcome's Build chose, else the first
-/// tool with Publr added, else the first one on this Mac.
+/// The agent Work on it hands a copy to: the first tool with Publr added, else the first one
+/// on this Mac.
 fn workTool() ?ai_tools.Tool {
-    const list = builders();
-    if (builder) |b| if (std.mem.indexOfScalar(ai_tools.Tool, list, b) != null) return b;
+    var list_buf: [handoff.tools.len]ai_tools.Tool = undefined;
+    const list = tools.connected(&handoff.tools, &list_buf);
     if (list.len > 0) return list[0];
     for (handoff.tools) |t| if (tools.status[@backingInt(t)] == .found) return t;
     return null;
@@ -4070,7 +4229,7 @@ fn handOff(pt: *ProjectTab) void {
     if (workTool()) |tool| {
         var cb: [1100]u8 = undefined;
         const command = tools.commandPath(tool, &cb) orelse "";
-        if (handoff.start(gpa, io, env_map, tool, command, folder, prompt)) return;
+        if (handoff.start(gpa, io, env_map, chosenTerminal(), tool, command, folder, prompt)) return;
         std.debug.print("desktop: could not start {s} in {s}\n", .{ tool.name(), folder });
     }
     platform.setClipboardText(prompt);
@@ -4184,6 +4343,136 @@ fn onMenu(_: ?*anyopaque, tag: u32) void {
     }
 }
 
+// `publr://` links.
+
+/// A `publr://` link macOS handed over. `publr://build?site=…&tool=…&prompt=…` is the
+/// admin's Build page asking for an AI tool on the project whose admin is `site`: started in
+/// the project's folder, in the terminal the person chose (Cursor in its own window), with the
+/// prompt as its first message. A project not on this Mac (on Cloud only) cannot be worked on
+/// here: Desktop comes forward and says so.
+fn onOpenUrl(url: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const link = links.parse(arena.allocator(), url) orelse {
+        std.debug.print("desktop: a link Desktop does not take: {s}\n", .{url});
+        return;
+    };
+    switch (link) {
+        .build => |b| buildLink(b),
+    }
+}
+
+fn buildLink(b: links.Build) void {
+    refreshSites();
+    const s = siteOfAdmin(b.site) orelse {
+        const a = frame_arena.allocator();
+        if (cloudProjectOfAdmin(b.site)) |p| return showNotice(
+            translated("This project isn\u{2019}t on this Mac"),
+            filled(a, translated("{name} is on Publr Cloud only. To build it with {tool}, the project has to be on this Mac first."), .{
+                .name = p.name,
+                .tool = b.tool.name(),
+            }) catch "",
+        );
+        return showNotice(
+            translated("No project on this Mac has this admin"),
+            filled(a, translated("{site} is not the admin of a project on this Mac, so {tool} has no folder to start in."), .{
+                .site = b.site,
+                .tool = b.tool.name(),
+            }) catch "",
+        );
+    };
+    var cb: [1100]u8 = undefined;
+    const command = tools.commandPath(b.tool, &cb) orelse "";
+    if (b.tool != .cursor and command.len == 0) {
+        tools.check();
+        return showNotice(
+            filled(frame_arena.allocator(), translated("{tool} isn\u{2019}t on this Mac"), .{
+                .tool = b.tool.name(),
+            }) catch "",
+            translated("Install it, or pick another tool on Build."),
+        );
+    }
+    if (handoff.start(gpa, io, env_map, chosenTerminal(), b.tool, command, s.folder, b.prompt)) return;
+    // The words are not lost: they wait on the clipboard for the person to paste.
+    platform.setClipboardText(b.prompt);
+    showNotice(
+        filled(frame_arena.allocator(), translated("{tool} did not start"), .{
+            .tool = b.tool.name(),
+        }) catch "",
+        translated("What you asked for is on the clipboard: start the tool in the project\u{2019}s folder and paste it."),
+    );
+}
+
+/// The project on this Mac whose admin is at `origin`: a local one by its name (the admin of
+/// `http://shop.localhost` is `http://admin.shop.localhost`), a folder linked to Cloud by its
+/// project's address.
+fn siteOfAdmin(origin: []const u8) ?sites_module.Site {
+    const host = links.hostOf(origin);
+    if (links.local(host)) {
+        for (sites.list.items) |s| if (s.address.len > 0 and links.adminOf(hostOnly(s.address), hostOnly(origin))) return s;
+        return null;
+    }
+    const slug = cloudSlugOf(host);
+    for (sites.list.items) |s| {
+        if (s.live.len > 0 and std.mem.eql(u8, cloudSlugOf(links.hostOf(s.live)), slug)) return s;
+        if (s.live_admin.len > 0 and std.ascii.eqlIgnoreCase(links.hostOf(s.live_admin), host)) return s;
+    }
+    return null;
+}
+
+/// The Cloud project whose admin is at `origin`, when Desktop is signed in and lists it.
+fn cloudProjectOfAdmin(origin: []const u8) ?@import("cloud.zig").Project {
+    const slug = cloudSlugOf(links.hostOf(origin));
+    for (cloud.spaces) |sp| for (sp.projects) |p| {
+        if (std.mem.eql(u8, cloudSlugOf(links.hostOf(p.address)), slug)) return p;
+    };
+    return null;
+}
+
+/// A Cloud host's project: its first label up to `--` (`shop-k3v9q2--admin.publr.app` is
+/// `shop-k3v9q2`).
+fn cloudSlugOf(host: []const u8) []const u8 {
+    const label = host[0 .. std.mem.indexOfScalar(u8, host, '.') orelse host.len];
+    return label[0 .. std.mem.indexOf(u8, label, "--") orelse label.len];
+}
+
+/// The host and port of an address, without its path or query.
+fn hostOnly(url: []const u8) []const u8 {
+    const rest = if (std.mem.indexOf(u8, url, "://")) |at| url[at + 3 ..] else return "";
+    return rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+}
+
+var notice_title: []u8 = "";
+var notice_text: []u8 = "";
+
+/// Desktop forward with a plain message, unless a sheet is at work (it stays as it is).
+fn showNotice(title: []const u8, text: []const u8) void {
+    platform.activate();
+    if (sheet_busy != null or deploy_job != null or building != null or open_sheet == .welcome) return;
+    if (notice_title.len > 0) gpa.free(notice_title);
+    if (notice_text.len > 0) gpa.free(notice_text);
+    notice_title = gpa.dupe(u8, title) catch "";
+    notice_text = gpa.dupe(u8, text) catch "";
+    open_sheet = .notice;
+    sheet_hover = .none;
+    window.setTextInput(false);
+    redrawAll();
+}
+
+fn noticeState() sheet.State {
+    const size = window.size();
+    return .{
+        .title = notice_title,
+        .description = notice_text,
+        .fields = &.{},
+        .primary = translated("OK"),
+        .primary_enabled = true,
+        .hover = sheet_hover,
+        .window_width = @floatCast(size.w),
+        .window_height = @floatCast(size.h),
+    };
+}
+
 // What Desktop keeps between starts.
 
 fn statePath(buf: []u8, name: []const u8) []const u8 {
@@ -4246,6 +4535,8 @@ test {
     _ = i18n;
     _ = apps_edit;
     _ = handoff;
+    _ = links;
+    _ = terminal_bridge;
 }
 
 // Settings: where sites live, the command in Terminal, and the build every project runs.
@@ -4428,6 +4719,9 @@ fn settingsState() settings.State {
         .app_language = app_language.label(),
         .project_language = projectLanguageLabel(settings_language),
         .tools = tools.rows(&tool_rows),
+        .terminals = terminal_found,
+        .terminal = chosenTerminal(),
+        .terminal_recommended = terminal_recommended,
         .version = updating.version,
         .update_line = updateLine(),
         .update_button = updateButton(),
@@ -4494,6 +4788,7 @@ fn clickSettings(t: settings.Target) void {
         .change_app_language => openLanguageSheet(.app),
         .change_project_language => openLanguageSheet(.projects),
         .connect_tool => |tool| tools.connect(tool),
+        .terminal => |i| if (i < terminal_found.len) chooseTerminal(terminal_found[i]),
         .update => clickUpdate(),
         .projects_update => {
             setProjectsUpdate(!projectsUpdate());
@@ -4693,4 +4988,44 @@ fn choosePublr(name: ?[]const u8, clear: bool) void {
         gpa.destroy(job);
         return;
     };
+}
+
+// The terminal AI tools start in.
+
+const terminals = @import("terminals.zig");
+
+var terminal_list: [terminals.all.len]terminals.Terminal = undefined;
+/// The terminals on this Mac, found at start.
+var terminal_found: []const terminals.Terminal = &.{};
+/// The one the person chose (welcome, Settings), or null: the recommended one.
+var terminal_pick: ?terminals.Terminal = null;
+var terminal_recommended: terminals.Terminal = .terminal;
+
+fn terminalPath(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}/terminal", .{support_dir}) catch "";
+}
+
+fn loadTerminal() void {
+    terminal_found = terminals.found(io, &terminal_list);
+    terminal_recommended = terminals.recommended(gpa, io, terminal_found);
+    var pb: [1024]u8 = undefined;
+    terminal_pick = terminals.load(io, terminalPath(&pb), terminal_found);
+}
+
+/// The terminal a tool starts in: the one chosen, else the recommended one.
+fn chosenTerminal() terminals.Terminal {
+    return terminal_pick orelse terminal_recommended;
+}
+
+/// `t` chosen and kept, so the welcome and Settings say the same.
+fn chooseTerminal(t: terminals.Terminal) void {
+    terminal_pick = t;
+    var pb: [1024]u8 = undefined;
+    terminals.save(io, terminalPath(&pb), t) catch |e| std.debug.print("desktop: saving the terminal: {t}\n", .{e});
+    redrawAll();
+}
+
+fn bridgePort(env: *const std.process.Environ.Map) u16 {
+    const text = env.get("DESKTOP_BRIDGE_PORT") orelse return terminal_bridge.default_port;
+    return std.fmt.parseInt(u16, text, 10) catch terminal_bridge.default_port;
 }

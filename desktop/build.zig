@@ -83,6 +83,8 @@ pub fn build(b: *std.Build) void {
     const app = platform_build.addAppBundle(b, exe, "Publr Desktop", "app.publr.desktop", .{
         .version = shown_version(b),
         .icon = b.path("assets/AppIcon.icns"),
+        // `publr://build?…`: the admin's Build page opening an AI tool on this Mac.
+        .url_schemes = &.{"publr"},
     });
     const bundled = b.addInstallArtifact(cli.artifact("publr"), .{
         .dest_dir = .{

@@ -6,6 +6,7 @@
 const std = @import("std");
 const platform = @import("platform");
 const ai_tools = @import("ai_tools.zig");
+const terminals = @import("terminals.zig");
 
 /// The tools a prompt can be handed to, in the order the welcome offers them.
 pub const tools = [_]ai_tools.Tool{ .claude, .codex, .cursor };
@@ -19,6 +20,7 @@ pub fn start(
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
+    terminal: terminals.Terminal,
     tool: ai_tools.Tool,
     command: []const u8,
     folder: []const u8,
@@ -28,7 +30,7 @@ pub fn start(
     std.debug.assert(prompt.len > 0);
 
     return switch (tool) {
-        .claude, .codex => inTerminal(gpa, io, env, command, folder, prompt) catch |e| {
+        .claude, .codex => inTerminal(gpa, io, env, terminal, command, folder, prompt) catch |e| {
             std.debug.print("desktop: handoff {t}: {t}\n", .{ tool, e });
             return false;
         },
@@ -46,6 +48,7 @@ fn inTerminal(
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
+    terminal: terminals.Terminal,
     command: []const u8,
     folder: []const u8,
     prompt: []const u8,
@@ -71,7 +74,16 @@ fn inTerminal(
 
     var script: std.Io.Writer.Allocating = .init(a);
     const w = &script.writer;
-    try w.writeAll("#!/bin/sh\nclear\ncd ");
+    try w.writeAll("#!/bin/sh\nclear\n");
+    // The tool's `publr` works with the config and sign-ins Desktop works with, not only the
+    // terminal's own.
+    for ([_][]const u8{ "PUBLR_CONFIG", "PUBLR_CREDENTIALS" }) |name| {
+        const value = env.get(name) orelse continue;
+        try w.print("export {s}=", .{name});
+        try quoted(w, value);
+        try w.writeAll("\n");
+    }
+    try w.writeAll("cd ");
     try quoted(w, folder);
     try w.writeAll(" || exit 1\nprompt=\"$(cat ");
     try quoted(w, prompt_path);
@@ -91,9 +103,8 @@ fn inTerminal(
         },
     });
 
-    // Opened as a file, it runs in the person's terminal app for `.command` files.
-    const url = try fileUrl(a, script_path);
-    platform.openInBrowser(url);
+    // Run in the terminal the person chose.
+    try terminals.open(gpa, io, terminal, script_path, folder);
     return true;
 }
 

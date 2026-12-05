@@ -10,6 +10,7 @@ const ui = @import("ui");
 const icons = @import("publr_icons");
 const Theme = @import("theme.zig").Theme;
 const ai_tools = @import("ai_tools.zig");
+const terminals_module = @import("terminals.zig");
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 const empty = @import("empty.zig");
@@ -51,6 +52,10 @@ pub const State = struct {
     project_language: []const u8,
     /// The AI tools, one row each.
     tools: []const ai_tools.Row,
+    /// The terminals on this Mac, the one tools start in, and the one recommended.
+    terminals: []const terminals_module.Terminal = &.{},
+    terminal: terminals_module.Terminal = .terminal,
+    terminal_recommended: terminals_module.Terminal = .terminal,
     /// This Desktop's version ("0.1.0"), how its updates stand, and the button beside them
     /// ("Restart to update"; empty for none).
     version: []const u8,
@@ -78,6 +83,7 @@ pub const Target = union(enum) {
     change_app_language,
     change_project_language,
     connect_tool: ai_tools.Tool,
+    terminal: usize,
     update,
     projects_update,
     advanced,
@@ -198,7 +204,7 @@ fn toolButton(s: State, u: *ui.Ui, i: usize) ?ui.Rect {
 }
 
 fn updatesTitle(s: State, u: *ui.Ui) f32 {
-    return toolRow(s, u, s.tools.len).y + section_gap - 6;
+    return toolRow(s, u, s.tools.len + terminalRows(s)).y + section_gap - 6;
 }
 
 /// Desktop's version and how its updates stand, the button at the right end.
@@ -349,6 +355,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     if (rowButton(u, appLanguageRow(s, u), changeLabel()).contains(x, y)) return .change_app_language;
     if (rowButton(u, projectLanguageRow(s, u), changeLabel()).contains(x, y)) return .change_project_language;
     for (s.tools, 0..) |tool, i| if (toolButton(s, u, i)) |b| if (b.contains(x, y)) return .{ .connect_tool = tool.tool };
+    for (0..s.terminals.len) |i| if (terminalRows(s) > 0 and terminalPill(s, u, i).contains(x, y)) return .{ .terminal = i };
     if (updateButton(s, u)) |b| if (b.contains(x, y)) return .update;
     if (projectsButton(s, u).contains(x, y)) return .projects_update;
     if (advancedRect(s, u).contains(x, y)) return .advanced;
@@ -451,6 +458,7 @@ fn drawPage(u: *ui.Ui, s: State, t: *const Theme) !void {
         .color = t.text2,
     });
     for (s.tools, 0..) |tool, i| try drawTool(u, s, t, i, tool);
+    try drawTerminal(u, s, t);
 
     // Updates.
     try sectionTitle(u, t, c, updatesTitle(s, u), translated("Updates"));
@@ -706,4 +714,70 @@ fn button(u: *ui.Ui, t: *const Theme, r: ui.Rect, text: []const u8, hovered: boo
         .color = if (enabled) t.text else t.text3,
         .@"align" = .center,
     });
+}
+
+// The terminal AI tools start in: a row under the tools, a pill per terminal on this Mac.
+
+/// One row when this Mac has more than Terminal to choose from.
+fn terminalRows(s: State) usize {
+    return if (s.terminals.len > 1) 1 else 0;
+}
+
+const terminal_text: ui.TextStyle = .{
+    .size = 13,
+    .weight = 500,
+};
+
+fn terminalText(s: State, i: usize, buf: []u8) []const u8 {
+    const term = s.terminals[i];
+    if (term != s.terminal_recommended) return term.name();
+    return std.fmt.bufPrint(buf, "{s} \u{00b7} {s}", .{ term.name(), translated("Recommended") }) catch term.name();
+}
+
+fn terminalPill(s: State, u: *ui.Ui, i: usize) ui.Rect {
+    const r = toolRow(s, u, s.tools.len);
+    var x = r.x + 140;
+    for (0..i) |before| {
+        var other: [96]u8 = undefined;
+        x += u.measure(terminalText(s, before, &other), terminal_text) + 26 + 6;
+    }
+    var buf: [96]u8 = undefined;
+    return .{
+        .x = x,
+        .y = r.y + (r.h - 32) / 2,
+        .w = u.measure(terminalText(s, i, &buf), terminal_text) + 26,
+        .h = 32,
+    };
+}
+
+/// "Terminal" and a pill per terminal, the one tools start in chosen.
+fn drawTerminal(u: *ui.Ui, s: State, t: *const Theme) !void {
+    if (terminalRows(s) == 0) return;
+    const r = toolRow(s, u, s.tools.len);
+    try u.text(.{
+        .x = r.x,
+        .y = r.y,
+        .w = 130,
+        .h = r.h,
+    }, translated("Terminal"), .{
+        .size = 14,
+        .weight = 600,
+        .color = t.text,
+    });
+    for (s.terminals, 0..) |term, i| {
+        const p = terminalPill(s, u, i);
+        const chosen = term == s.terminal;
+        var buf: [96]u8 = undefined;
+        try u.box(p, .{
+            .fill = if (chosen) t.selected else if (same(s.hover, .{ .terminal = i })) t.hover else t.bg,
+            .border = if (chosen) t.input else t.border,
+            .radius = 16,
+        });
+        try u.text(p, terminalText(s, i, &buf), .{
+            .size = terminal_text.size,
+            .weight = terminal_text.weight,
+            .color = if (chosen) t.text else t.text2,
+            .@"align" = .center,
+        });
+    }
 }
