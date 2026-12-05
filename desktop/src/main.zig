@@ -19,6 +19,7 @@ const remote = @import("remote.zig");
 const servers_module = @import("servers.zig");
 const Sites = sites_module.Sites;
 const Thumbs = @import("thumbs.zig").Thumbs;
+const ThumbWant = @import("thumbs.zig").Want;
 const sheet = @import("sheet.zig");
 const settings = @import("settings.zig");
 const command_line = @import("command_line.zig");
@@ -153,6 +154,8 @@ var gpu: platform.gpu.Gpu = undefined;
 var surface: platform.gpu.Surface = undefined;
 var u: *ui.Ui = undefined;
 var thumbs: Thumbs = undefined;
+/// Set once `thumbs` is made: the window is focused while it is being created, before.
+var thumbs_ready = false;
 var theme: *const themes.Theme = &themes.light;
 var theme_forced = false;
 
@@ -393,12 +396,16 @@ pub fn main(init: std.process.Init) !void {
     surface = try gpu.surface(window);
     try u.attachGpu(&gpu, surface.format);
     thumbs = try Thumbs.init(gpa, io, support_dir, window, u, redrawAll);
+    thumbs_ready = true;
     var names: [256][]const u8 = undefined;
     const n = @min(sites.list.items.len, names.len);
     for (sites.list.items[0..n], 0..) |s, i| names[i] = s.name;
     thumbs.loadSaved(names[0..n]);
-    for (sites.list.items) |s| if (s.running) thumbs.take(s.name, s.address);
     thumbs.loadSaved(cloudThumbNames());
+    // Running sites asked now, and every few seconds while Desktop is in front: a picture
+    // is taken again once its site changed.
+    checkThumbs();
+    thumbs.poll(pollThumbs);
     takeServerThumbs();
     // Where every site stands against Cloud's release, asked off the main thread.
     checkStandings(true);
@@ -1224,8 +1231,10 @@ fn siteMenu(name: []const u8) []const home.MenuItem {
 
 fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
     // Back from installing a tool, or from Cursor's own Install.
+    if (event == .focus) focused = event.focus;
     if (event == .focus and event.focus) {
         tools.check();
+        checkThumbs();
         redrawAll();
     }
     if (open_sheet != null) switch (event) {
@@ -1835,6 +1844,48 @@ fn takeAppThumbs(folder: []const u8, apps: []const project.App) void {
     for (apps[0..n], 0..) |app, k| if (app.address.len > 0) thumbs.take(names[k], app.address);
 }
 
+/// Desktop is the app in front: only then are running sites asked if they changed.
+var focused = true;
+
+/// The pictures of what runs on this Mac: each running site's card, and the apps of open
+/// projects whose site runs. Stopped sites have none (nothing to ask).
+fn runningThumbs(a: std.mem.Allocator) []const ThumbWant {
+    var wants: std.ArrayList(ThumbWant) = .empty;
+    for (sites.list.items) |s| if (s.running and s.address.len > 0) wants.append(a, .{
+        .name = s.name,
+        .address = s.address,
+    }) catch {};
+    for (tabs.items) |t| {
+        const pt = t.project;
+        const s = sites.find(pt.folder) orelse continue;
+        if (!s.running) continue;
+        for (pt.apps) |app| if (app.address.len > 0) wants.append(a, .{
+            .name = a.dupe(u8, appThumbName(a.alloc(u8, 256) catch continue, pt.folder, app.name)) catch continue,
+            .address = app.address,
+        }) catch {};
+    }
+    return wants.items;
+}
+
+/// Pictures of running sites taken again where the site changed since.
+fn checkThumbs() void {
+    if (!thumbs_ready) return;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    thumbs.check(runningThumbs(arena.allocator()));
+}
+
+/// Every picture of a running site taken again (Refresh).
+fn takeRunningThumbs() void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (runningThumbs(arena.allocator())) |w| thumbs.take(w.name, w.address);
+}
+
+fn pollThumbs() void {
+    if (focused) checkThumbs();
+}
+
 fn projectTabOf(folder: []const u8, live: []const u8) ?usize {
     for (tabs.items, 0..) |t, i| {
         const pt = t.project;
@@ -1991,6 +2042,7 @@ fn setView(v: home.View) void {
     view = v;
     scroll = 0;
     refreshSites();
+    checkThumbs();
 }
 
 /// A folder on Home opened: its dashboard, the Cloud project's when it is linked to one (this
@@ -3908,6 +3960,7 @@ fn handOff(pt: *ProjectTab) void {
 /// read again (a project made on Cloud since shows).
 fn refreshAll() void {
     refreshSites();
+    takeRunningThumbs();
     if (cloud.token != null) cloud.refresh();
     redrawAll();
 }

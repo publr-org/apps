@@ -378,6 +378,21 @@ pub const WebView = struct {
         _ = objc.msgId(self.wk, "loadRequest:", objc.msgId(objc.class("NSURLRequest"), "requestWithURL:", nsurl));
     }
 
+    /// Loads `url` from the server, whatever the cache keeps of it (a page served with
+    /// `max-age` would otherwise come back as it was).
+    pub fn loadUrlFresh(self: *WebView, url: [:0]const u8) void {
+        const nsurl = objc.msgId(objc.class("NSURL"), "URLWithString:", objc.string(url));
+        // NSURLRequestReloadIgnoringLocalCacheData, no timeout of its own (60 s).
+        const request = objc.send(*const fn (id, SEL, id, usize, f64) callconv(.c) id)(
+            objc.class("NSURLRequest"),
+            objc.sel("requestWithURL:cachePolicy:timeoutInterval:"),
+            nsurl,
+            1,
+            60,
+        );
+        _ = objc.msgId(self.wk, "loadRequest:", request);
+    }
+
     pub fn loadHtml(self: *WebView, html: [:0]const u8) void {
         _ = objc.send(*const fn (id, SEL, id, id) callconv(.c) id)(self.wk, objc.sel("loadHTMLString:baseURL:"), objc.string(html), null);
     }

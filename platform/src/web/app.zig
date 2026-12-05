@@ -177,6 +177,11 @@ pub const WebView = struct {
         self.url = std.heap.c_allocator.dupe(u8, url) catch return;
     }
 
+    /// As `loadUrl`: the browser fetches its frames as it does any page.
+    pub fn loadUrlFresh(self: *WebView, url: [:0]const u8) void {
+        self.loadUrl(url);
+    }
+
     pub fn loadHtml(self: *WebView, html: [:0]const u8) void {
         _ = self;
         _ = html;
