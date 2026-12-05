@@ -613,7 +613,9 @@ fn viewItems() []const home.Item {
             if (serverOf(s)) |i| addServer(a, i) else addLocal(a, name);
         },
         .all => {
-            for (sites.list.items) |s| if (serverOf(s) == null) addLocal(a, s.name);
+            // Each folder's sites, then everything on Cloud as one section.
+            for (sites.list.items) |s| if (s.live.len == 0 and serverOf(s) == null) addLocal(a, s.name);
+            for (sites.list.items) |s| if (s.live.len > 0 and serverOf(s) == null) addLocal(a, s.name);
             addUnlinked(a, null);
             addServers(a);
             groupItems(a);
@@ -786,15 +788,25 @@ fn addLocal(a: std.mem.Allocator, name: []const u8) void {
         state = syncing.stateOf(s.name) orelse .checking;
     }
     const label_buf = a.alloc(u8, 128) catch return;
-    const detail = if (linked) sharedDetail(s, state, label_buf) else if (s.running) translated("Running") else translated("Stopped");
+    const coming_up = !s.running and isStarting(s.name);
+    const detail = if (coming_up) translated("Starting\u{2026}") else if (linked) sharedDetail(s, state, label_buf) else if (s.running) translated("Running") else translated("Stopped");
     var kb: [256]u8 = undefined;
-    const thumb = if (thumbs.key(&kb, s.name)) |k| a.dupe(u8, k) catch null else null;
+    // A linked folder's card is the Cloud site: always Cloud's picture, never this Mac's
+    // copy's (none until Cloud's is taken).
+    const key = if (linked) blk: {
+        const at = linkedProject(s) orelse break :blk null;
+        var nb: [256]u8 = undefined;
+        const tname = std.fmt.bufPrint(&nb, "cloud-{s}", .{cloud.spaces[at.space].projects[at.project].slug}) catch break :blk null;
+        break :blk thumbs.key(&kb, tname);
+    } else thumbs.key(&kb, s.name);
+    const thumb = if (key) |k| a.dupe(u8, k) catch null else null;
     items.append(gpa, .{
         .name = shownName(s),
         .detail = detail,
         .kind = if (linked) .both else .local,
         .running = if (linked) state != .failed else s.running,
-        .changed = linked and state == .waiting and syncing.reviewOf(s.name) != null,
+        // The amber dot: a review waiting, or a server coming up.
+        .changed = coming_up or (linked and state == .waiting and syncing.reviewOf(s.name) != null),
         .thumb = thumb,
         .badge = if (update_failed.get(s.name) != null) .update_failed else if (isDevBuild(s)) .dev_build else .none,
     }) catch return;
@@ -950,6 +962,11 @@ fn cloudChanged() void {
         sheet_error = null;
         sheet_error_listing = false;
     }
+    // Links are read again from disk so each is judged against this listing.
+    sites.refresh();
+    noteRemovedOnCloud();
+    forgetRemovedLinks();
+    syncTabs();
     thumbs.loadSaved(cloudThumbNames());
     // Pictures of the live sites; previews are private.
     for (cloud.spaces) |sp| for (sp.projects) |p| if (!p.preview) {
@@ -1026,6 +1043,7 @@ fn homeState() home.State {
             .settings => translated("Settings"),
         },
     };
+    st.start_all = startAllState();
     if (menu) |m| st.menu = .{
         .x = m.x,
         .y = if (m.of == .account) home.accountMenuBottom(st) else m.y,
@@ -1407,6 +1425,7 @@ fn clickHome(t: home.Target, m: platform.event.Mouse) void {
             .y = @floatCast(m.y + 8),
         },
         .new_site => if (view == .servers) openAddServer() else openNewSite(),
+        .start_all => startAll(),
         .sign_in => if (cloud.status == .signed_out) cloud.signIn(),
         .empty_action => switch (home.emptyAction(homeState())) {
             .new_project => openNewSite(),
@@ -2050,6 +2069,8 @@ fn setView(v: home.View) void {
 fn openLocal(name: []const u8) void {
     const s = sites.find(name) orelse return;
     if (serverOf(s)) |i| return openServerTab(i);
+    // A stopped site on this Mac starts as its page opens (a linked folder's site is on Cloud).
+    if (s.live.len == 0 and !s.running) startInBackground(name);
     openProjectTab(shownName(s), name, s.live, spaceOf(s.live));
 }
 
@@ -3579,6 +3600,8 @@ fn projectPage(i: usize) project.State {
         .update_available => .none,
         .up_to_date => .none,
     } else .none;
+    // A stopped site on this Mac starts as its page opens; the callout offers Keep stopped.
+    const coming_up = kind == .local and !local.?.running and isStarting(pt.folder);
     return .{
         .top = bar.height,
         .width = @floatCast(size.w),
@@ -3587,7 +3610,7 @@ fn projectPage(i: usize) project.State {
         .kind = kind,
         .status = switch (kind) {
             .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}, false),
-            .local => if (local.?.running) translated("Running on this Mac") else translated("Stopped"),
+            .local => if (local.?.running) translated("Running on this Mac") else if (coming_up) translated("Starting\u{2026}") else translated("Stopped"),
             .cloud => translated("Live on Cloud"),
             .server => if (copy)
                 syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}, true)
@@ -3596,7 +3619,7 @@ fn projectPage(i: usize) project.State {
         },
         .running = if (kind == .local) local.?.running else state != .failed,
         .changed = copy and (state == .unsent or state == .waiting),
-        .callout = if (!copy) version_callout else switch (state) {
+        .callout = if (coming_up) .starting else if (!copy) version_callout else switch (state) {
             // Agents' work goes up as a review; nobody sends a shared site's copy by hand.
             .unsent => .none,
             .waiting => if (waiting) .waiting else .none,
@@ -3672,7 +3695,7 @@ fn clickProject(i: usize, target: project.Target) void {
             pt.move = null;
             if (m.direction == .up) retryShare(pt.folder) else startClone(pt);
         },
-        .callout => if (pt.live.len == 0) openUpgrade(pt.folder) else if (syncing.reviewOf(pt.folder) != null) openReview(pt.folder, pt.live) else syncing.send(pt.folder),
+        .callout => if (isStarting(pt.folder)) keepStopped(pt.folder) else if (pt.live.len == 0) openUpgrade(pt.folder) else if (syncing.reviewOf(pt.folder) != null) openReview(pt.folder, pt.live) else syncing.send(pt.folder),
         .rare => |r| switch (r) {
             .rename => if (pt.folder.len > 0) renameLocal(pt.folder) else if (cloudProjectOf(pt.live)) |p| openRename(.{
                 .cloud = p.slug,
@@ -3717,6 +3740,104 @@ fn closeTab(i: usize) void {
         if (a == i) return showTab(@min(i, tabs.items.len - 1));
         active = if (a > i) a - 1 else a;
     }
+    redrawAll();
+}
+
+/// Sites on this Mac being started now (by Start all, or as their page opened), by name,
+/// each with whether the person asked to keep it stopped. Main thread only.
+var starting: std.StringHashMapUnmanaged(bool) = .empty;
+
+/// Being started, and not to be stopped again once up.
+fn isStarting(name: []const u8) bool {
+    return if (starting.get(name)) |kept| !kept else false;
+}
+
+/// `name`'s server started off the main thread; its card and page say so until it answers.
+fn startInBackground(name: []const u8) void {
+    // Asked again while it starts: it stays up after all.
+    if (starting.getPtr(name)) |kept| {
+        kept.* = false;
+        return;
+    }
+    const owned = gpa.dupe(u8, name) catch return;
+    starting.put(gpa, owned, false) catch return gpa.free(owned);
+    const job = gpa.create(BackgroundStart) catch {
+        _ = starting.remove(owned);
+        return gpa.free(owned);
+    };
+    job.* = .{
+        .name = owned,
+    };
+    platform.spawn(BackgroundStart.run, .{job}) catch {
+        _ = starting.remove(owned);
+        gpa.free(owned);
+        gpa.destroy(job);
+    };
+}
+
+const BackgroundStart = struct {
+    /// The key in `starting`, freed as it is taken out.
+    name: []const u8,
+    /// Keep stopped was asked while it started: it is stopped again.
+    stop: bool = false,
+
+    fn run(self: *BackgroundStart) void {
+        if (self.stop) sites.stop(self.name) else sites.start(self.name);
+        platform.runOnMain(self, finished);
+    }
+
+    fn finished(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *BackgroundStart = @ptrCast(@alignCast(ctx));
+        if (!self.stop) {
+            if (starting.get(self.name) orelse false) {
+                // Up, but the person asked to keep it stopped: stopped again, off this thread.
+                self.stop = true;
+                platform.spawn(run, .{self}) catch {};
+                return;
+            }
+            // Its apps' pictures, now that it answers.
+            for (tabs.items) |t| if (std.mem.eql(u8, t.project.folder, self.name)) takeAppThumbs(t.project.folder, t.project.apps);
+        }
+        _ = starting.remove(self.name);
+        gpa.free(self.name);
+        gpa.destroy(self);
+        refreshSites();
+        redrawAll();
+    }
+};
+
+/// Keep stopped: the site starting now is stopped again as soon as it is up.
+fn keepStopped(name: []const u8) void {
+    if (starting.getPtr(name)) |kept| kept.* = true;
+    redrawAll();
+}
+
+/// Whether the page lists site `s` among those Start all starts: every folder on this Mac
+/// the page shows. On a Cloud page, that is the Cloud projects' copies here.
+fn startAllCovers(s: @import("sites.zig").Site) bool {
+    return switch (view) {
+        .all => true,
+        .local => s.live.len == 0,
+        .cloud => s.live.len > 0,
+        .space => |i| if (linkedProject(s)) |at| at.space == i else false,
+        .dev => isDevBuild(s),
+        .folder => |i| s.live.len == 0 and i < folderList().len and std.mem.eql(u8, siteWhere(s), folder_paths[i]),
+        .recents, .servers, .settings => false,
+    };
+}
+
+fn startAllState() home.StartAll {
+    var waiting = false;
+    for (sites.list.items) |s| if (startAllCovers(s) and !s.running) {
+        if (!starting.contains(s.name)) return .ready;
+        waiting = true;
+    };
+    return if (waiting) .starting else .hidden;
+}
+
+/// Every stopped site the page lists, started at once.
+fn startAll() void {
+    for (sites.list.items) |s| if (startAllCovers(s) and !s.running) startInBackground(s.name);
     redrawAll();
 }
 
@@ -3968,7 +4089,35 @@ fn refreshAll() void {
 /// The site list read again, and every open tab told what changed in it.
 fn refreshSites() void {
     sites.refresh();
+    forgetRemovedLinks();
     syncTabs();
+}
+
+/// The live addresses (hosts) folders here are linked to that Cloud's last listing did not
+/// have: projects removed on Cloud. Their folders are sites on this Mac again; `cloud.json`
+/// stays on disk. Only a listing decides it, so a folder deployed since keeps its new link.
+var removed_on_cloud: std.StringHashMapUnmanaged(void) = .empty;
+
+/// Cloud listed again: which links point at projects it no longer has.
+fn noteRemovedOnCloud() void {
+    var keys = removed_on_cloud.keyIterator();
+    while (keys.next()) |k| gpa.free(k.*);
+    removed_on_cloud.clearRetainingCapacity();
+    if (cloud.status != .signed_in or cloud.listing == null) return;
+    for (sites.list.items) |s| if (s.live.len > 0 and linkedProject(s) == null) {
+        const host = gpa.dupe(u8, hostOf(s.live)) catch continue;
+        const slot = removed_on_cloud.getOrPut(gpa, host) catch {
+            gpa.free(host);
+            continue;
+        };
+        if (slot.found_existing) gpa.free(host);
+    };
+}
+
+fn forgetRemovedLinks() void {
+    for (sites.list.items) |*s| {
+        if (s.live.len > 0 and removed_on_cloud.contains(hostOf(s.live))) sites.forgetLink(s);
+    }
 }
 
 /// Each open project's tab as the site list now has it: a folder that went to Cloud (by

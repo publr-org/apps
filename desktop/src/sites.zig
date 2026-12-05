@@ -131,6 +131,14 @@ pub const Sites = struct {
         site.live_admin = self.gpa.dupe(u8, link.admin) catch "";
     }
 
+    /// Takes a site's Cloud link off in this listing only; its `cloud.json` stays as it is.
+    pub fn forgetLink(self: *Sites, site: *Site) void {
+        if (site.live.len > 0) self.gpa.free(site.live);
+        if (site.live_admin.len > 0) self.gpa.free(site.live_admin);
+        site.live = "";
+        site.live_admin = "";
+    }
+
     /// A folder cloned from a site (`publr clone`) is that site's working copy too.
     fn readClone(self: *Sites, a: std.mem.Allocator, site: *Site) void {
         const path = std.fs.path.join(a, &.{ site.folder, ".publr", "clone.json" }) catch return;

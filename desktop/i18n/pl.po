@@ -885,6 +885,15 @@ msgstr "Nie udało się utworzyć projektu."
 msgid "The project could not be made. Try again, or take the dashboard."
 msgstr "Nie udało się utworzyć projektu. Spróbuj ponownie albo przejdź do pulpitu."
 
+msgid "Start all"
+msgstr "Uruchom wszystkie"
+
+msgid "Starting…"
+msgstr "Uruchamianie…"
+
+msgid "Keep stopped"
+msgstr "Nie uruchamiaj"
+
 msgid "Work on it"
 msgstr "Pracuj nad nim"
 

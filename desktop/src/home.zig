@@ -136,6 +136,8 @@ pub const Target = union(enum) {
     show_list,
     /// Every site on this Mac and every Cloud project read again.
     refresh,
+    /// Every stopped site on this Mac the page lists, started at once.
+    start_all,
     new_site,
     /// The button of the empty state, when a view has nothing in it: what `emptyAction` says.
     empty_action,
@@ -170,7 +172,12 @@ pub const State = struct {
     scroll: f32,
     menu: ?Menu,
     title: []const u8,
+    start_all: StartAll = .hidden,
 };
+
+/// Start all, left of New project: offered while a site the page lists is stopped, saying
+/// so while they start.
+pub const StartAll = enum { hidden, ready, starting };
 
 fn same(a: Target, b: Target) bool {
     return std.meta.eql(a, b);
@@ -455,6 +462,21 @@ fn newSiteRect(s: State, u: *ui.Ui) ui.Rect {
     };
 }
 
+fn startAllLabel(s: State) []const u8 {
+    return if (s.start_all == .starting) translated("Starting\u{2026}") else translated("Start all");
+}
+
+fn startAllRect(s: State, u: *ui.Ui) ui.Rect {
+    const n = newSiteRect(s, u);
+    const w = u.measure(startAllLabel(s), button_text) + 28;
+    return .{
+        .x = n.x - 8 - w,
+        .y = n.y,
+        .w = w,
+        .h = n.h,
+    };
+}
+
 fn layoutRect(s: State, which: Layout) ui.Rect {
     return .{
         .x = s.width - pad - 64 + @as(f32, if (which == .list) 32 else 0),
@@ -631,6 +653,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     }
     if (y < s.top + header_height + head_height) {
         if (newSiteRect(s, u).contains(x, y)) return .new_site;
+        if (s.start_all == .ready and startAllRect(s, u).contains(x, y)) return .start_all;
         return .none;
     }
     if (!contentRect(s).contains(x, y)) return .none;
@@ -662,6 +685,7 @@ pub fn targetRect(s: State, u: *ui.Ui, t: Target) ?ui.Rect {
         .show_list => layoutRect(s, .list),
         .refresh => refreshRect(s),
         .new_site => newSiteRect(s, u),
+        .start_all => startAllRect(s, u),
         .empty_action => empty.actionRect(u, contentRect(s), emptyState(s)),
         // Clipped to the content: the item may be half scrolled out.
         .item, .item_menu => |i| clipTo(itemRect(s, i), contentRect(s)),
@@ -952,7 +976,8 @@ fn drawHeader(u: *ui.Ui, s: State, t: *const Theme) !void {
 /// The page's title and how many projects it holds, with New project: the admin's page head.
 fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
     const x = sidebar_width + pad;
-    const w = @max(0, newSiteRect(s, u).x - x - 16);
+    const buttons_x = if (s.start_all == .hidden) newSiteRect(s, u).x else startAllRect(s, u).x;
+    const w = @max(0, buttons_x - x - 16);
     try u.text(.{
         .x = x,
         .y = s.top + header_height + 24,
@@ -975,6 +1000,22 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
         .size = 14,
         .color = t.text2,
     });
+
+    if (s.start_all != .hidden) {
+        const r = startAllRect(s, u);
+        const hovered = s.start_all == .ready and same(s.hover, .start_all);
+        try u.box(r, .{
+            .fill = if (hovered) t.hover else t.bg,
+            .border = t.input,
+            .radius = 8,
+        });
+        try u.text(r, startAllLabel(s), .{
+            .size = button_text.size,
+            .weight = button_text.weight,
+            .color = if (s.start_all == .starting) t.text2 else t.text,
+            .@"align" = .center,
+        });
+    }
 
     const n = newSiteRect(s, u);
     var fill = t.primary;

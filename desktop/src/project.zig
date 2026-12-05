@@ -130,7 +130,8 @@ pub const Target = union(enum) {
 /// What needs the person now, if anything.
 /// The callout under the header: the work waiting for Cloud (a linked folder), or where a
 /// site on this Mac stands against the Publr Cloud runs.
-pub const Callout = enum { none, unsent, waiting, failed, local_only, update_out };
+/// `starting`: a stopped site on this Mac starting as its page opened, with Keep stopped.
+pub const Callout = enum { none, unsent, waiting, failed, local_only, update_out, starting };
 
 pub const State = struct {
     /// Where the tab's content starts: under the tab bar.
@@ -278,7 +279,7 @@ fn cloneRect(s: State, u: *ui.Ui) ui.Rect {
 fn statusShown(s: State) bool {
     if (s.move != null) return true;
     return switch (s.callout) {
-        .none, .local_only, .update_out => true,
+        .none, .local_only, .update_out, .starting => true,
         .unsent, .waiting, .failed => false,
     };
 }
@@ -861,6 +862,7 @@ fn calloutLabel(c: Callout) []const u8 {
         .waiting => translated("Open review"),
         .local_only => translated("Convert to regular build"),
         .update_out => translated("Update"),
+        .starting => translated("Keep stopped"),
         .failed, .none => "",
     };
 }
@@ -905,6 +907,7 @@ fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
         .waiting => icons.branch,
         .local_only => icons.alert_triangle,
         .update_out => icons.sync,
+        .starting => icons.loader,
         .failed, .none => icons.alert_triangle,
     };
     const text_x = try calloutBox(u, t, r, r.y + (r.h - 32) / 2, glyph, s.callout == .failed);
@@ -912,6 +915,7 @@ fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
         .unsent => translated("Changes not on Cloud"),
         .waiting => translated("Waiting for review"),
         .local_only, .update_out => s.callout_title,
+        .starting => translated("Starting the site\u{2026}"),
         .failed, .none => if (s.failed_why.len > 0) s.failed_why else if (s.kind == .server)
             translated("Can\u{2019}t reach the site")
         else
