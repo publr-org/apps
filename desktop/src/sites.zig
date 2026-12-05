@@ -91,6 +91,11 @@ pub const Sites = struct {
         };
         if (self.folder.len > 0) self.gpa.free(self.folder);
         self.folder = self.gpa.dupe(u8, config.folder) catch "";
+        config.command = self.command_path;
+        // Sites running since before an update get their name.localhost address here.
+        if (core.router.ensure(&config, self.command_path, .some_running)) |_| {} else |e| {
+            std.debug.print("desktop: the address router: {t}\n", .{e});
+        }
         const found = core.Sites.find(&config) catch |e| {
             std.debug.print("desktop: listing sites: {t}\n", .{e});
             return;
