@@ -131,6 +131,8 @@ const ProjectTab = struct {
     move: ?moving.State = null,
     /// Its apps being asked of the Publr it lives on.
     apps_loading: bool = false,
+    /// Work on it pressed with no copy here: the copy, once cloned, goes to the agent.
+    work_after_clone: bool = false,
 };
 
 const Hover = union(enum) {
@@ -450,8 +452,9 @@ pub fn main(init: std.process.Init) !void {
     // `--open <folder>` (`publr desktop <name>`): that site's tab.
     if (openArg(init)) |folder| if (sites.atFolder(folder)) |s| openLocal(s.name);
     // `DESKTOP_OPEN_LIVE=<address>`: a project elsewhere opened, as a Cloud project is (tests).
+    // A self-hosted site among Desktop's opens as its own (`servers`).
     if (env.get("DESKTOP_OPEN_LIVE")) |live| {
-        openProjectTab(hostOf(live), "", live, "");
+        if (servers.find(live)) |i| openServerTab(i) else openProjectTab(hostOf(live), "", live, "");
         // `DESKTOP_VIEW=clone`: its Clone to this Mac pressed.
         if (env.get("DESKTOP_VIEW")) |v| if (std.mem.eql(u8, v, "clone")) {
             if (active) |i| startClone(tabs.items[i].project);
@@ -597,11 +600,13 @@ fn viewItems() []const home.Item {
     items.clearRetainingCapacity();
     item_refs.clearRetainingCapacity();
     switch (view) {
+        // A self-hosted site's copy is that site's card, as a shared site's copy is its own.
         .recents => for (recents.items) |name| {
-            if (sites.find(name) != null) addLocal(a, name);
+            const s = sites.find(name) orelse continue;
+            if (serverOf(s)) |i| addServer(a, i) else addLocal(a, name);
         },
         .all => {
-            for (sites.list.items) |s| addLocal(a, s.name);
+            for (sites.list.items) |s| if (serverOf(s) == null) addLocal(a, s.name);
             addUnlinked(a, null);
             addServers(a);
             groupItems(a);
@@ -620,7 +625,9 @@ fn viewItems() []const home.Item {
         },
         .dev => for (sites.list.items) |s| if (isDevBuild(s)) addLocal(a, s.name),
         .cloud => {
-            for (sites.list.items) |s| if (s.live.len > 0) addLocal(a, s.name);
+            for (sites.list.items) |s| {
+                if (s.live.len > 0 and serverOf(s) == null) addLocal(a, s.name);
+            }
             addUnlinked(a, null);
         },
         .space => |i| {
@@ -672,8 +679,23 @@ fn isDevBuild(s: @import("sites.zig").Site) bool {
 /// failure). Its copy on this Mac follows Cloud by itself and is not spoken of.
 fn sharedDetail(s: @import("sites.zig").Site, state: syncing.State, buf: []u8) []const u8 {
     if (state == .waiting and syncing.reviewOf(s.name) != null) return translated("Review waiting");
-    if (state == .failed) return syncing.labelOf(s.name, state, buf);
+    if (state == .failed) return syncing.labelOf(s.name, state, buf, serverOf(s) != null);
     return hostOf(s.live);
+}
+
+/// The self-hosted site a folder on this Mac is a copy of (`publr clone <address>`), by its
+/// place in `servers.list`; null for any other folder.
+fn serverOf(s: @import("sites.zig").Site) ?usize {
+    if (s.live.len == 0) return null;
+    return servers.find(s.live);
+}
+
+/// The copy on this Mac of the self-hosted site at `address`, if there is one.
+fn serverCopy(address: []const u8) ?@import("sites.zig").Site {
+    for (sites.list.items) |s| {
+        if (s.live.len > 0 and servers_module.sameSite(s.live, address)) return s;
+    }
+    return null;
 }
 
 /// Sites whose update failed, with why: their card says so until one succeeds.
@@ -831,10 +853,11 @@ fn siteRunning(name: []const u8) bool {
     return s.running;
 }
 
-/// A folder's sync needs a sign-on token for its project; Cloud gives one when signed in.
-fn syncSignOn(slug: []const u8) void {
-    if (cloud.token == null) return syncing.signedOn(slug, null);
-    cloud.signOnTo(slug, syncSignedOn);
+/// A folder's sync needs a sign-on token for its project; Cloud gives one when signed in. A
+/// self-hosted site's copy has none to be had: its sign-in is the command's (`publr login`).
+fn syncSignOn(site: []const u8) void {
+    if (cloud.token == null or servers.find(site) != null) return syncing.cannotSignIn(site);
+    cloud.signOnTo(syncing.slugOf(site), syncSignedOn);
 }
 
 fn syncSignedOn(signed: @import("cloud.zig").SignedOn) void {
@@ -855,9 +878,12 @@ fn counts() struct {
 } {
     var mine: usize = 0;
     var dev: usize = 0;
+    // A self-hosted site's copy is counted once, as that site.
+    var copies: usize = 0;
     for (sites.list.items) |s| {
         if (s.live.len == 0) mine += 1;
         if (isDevBuild(s)) dev += 1;
+        if (serverOf(s) != null) copies += 1;
     }
     var unlinked: usize = 0;
     var on_cloud: usize = 0;
@@ -866,7 +892,7 @@ fn counts() struct {
         if (!hasLocalCopy(p)) unlinked += 1;
     };
     return .{
-        .all = sites.list.items.len + unlinked + servers.list.items.len,
+        .all = sites.list.items.len - copies + unlinked + servers.list.items.len,
         .local = mine,
         .cloud = on_cloud,
         .dev = dev,
@@ -1837,6 +1863,13 @@ fn openInBrowserAt(folder: []const u8, live: []const u8, path: []const u8) void 
         if (folder.len > 0) openLocalInBrowser(folder, path);
         return;
     }
+    // A self-hosted site (its copy's link included): its own address, the browser's sign-in.
+    if (servers.find(live) != null) {
+        const a = frame_arena.allocator();
+        const base = std.mem.trimEnd(u8, live, "/");
+        const url = std.fmt.allocPrintSentinel(a, "{s}{s}", .{ base, path }, 0) catch return;
+        return platform.openInBrowser(url);
+    }
     if (cloud.token == null) {
         const a = frame_arena.allocator();
         const base = if (std.mem.startsWith(u8, path, "/admin")) adminBaseOf(a, live) orelse return else std.mem.trimEnd(u8, live, "/");
@@ -1901,9 +1934,16 @@ fn viewSite(folder: []const u8, live: []const u8) void {
     platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{s.address}, 0) catch return);
 }
 
-/// The review of the folder's sent work, on Cloud, in the browser, signed in.
+/// The review of the folder's sent work in the browser: on Cloud signed in; on a self-hosted
+/// site at the address it gave, where the browser keeps its own sign-in.
 fn openReview(name: []const u8, live: []const u8) void {
     const review = syncing.reviewOf(name) orelse return;
+    if (servers.find(live) != null) {
+        if (std.mem.indexOf(u8, review, "://") == null) return openInBrowserAt("", live, review);
+        const a = frame_arena.allocator();
+        const url = std.fmt.allocPrintSentinel(a, "{s}", .{review}, 0) catch return;
+        return platform.openInBrowser(url);
+    }
     openInBrowserAt("", live, pathOf(review));
 }
 
@@ -1955,6 +1995,7 @@ fn setView(v: home.View) void {
 /// Mac keeps the folder in sync).
 fn openLocal(name: []const u8) void {
     const s = sites.find(name) orelse return;
+    if (serverOf(s)) |i| return openServerTab(i);
     openProjectTab(shownName(s), name, s.live, spaceOf(s.live));
 }
 
@@ -1982,22 +2023,38 @@ fn takeServerThumbs() void {
 }
 
 fn addServers(a: std.mem.Allocator) void {
-    for (servers.list.items, 0..) |address, i| {
-        var kb: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
-        const thumb = if (thumbs.key(&kb, serverThumbName(&nb, address))) |key| a.dupe(u8, key) catch null else null;
-        const host = servers_module.hostOf(address);
-        items.append(gpa, .{
-            .name = host,
-            .detail = if (servers.signedIn(i)) host else translated("Signed out"),
-            .kind = .server,
-            .running = servers.signedIn(i),
-            .thumb = thumb,
-        }) catch return;
-        item_refs.append(gpa, .{
-            .server = i,
-        }) catch {};
+    for (0..servers.list.items.len) |i| addServer(a, i);
+}
+
+/// A self-hosted site's card: its address; with a copy on this Mac, a review waiting or a
+/// failure, as a shared site's card says them.
+fn addServer(a: std.mem.Allocator, i: usize) void {
+    std.debug.assert(i < servers.list.items.len);
+    const address = servers.list.items[i];
+    var kb: [256]u8 = undefined;
+    var nb: [256]u8 = undefined;
+    const thumb = if (thumbs.key(&kb, serverThumbName(&nb, address))) |key| a.dupe(u8, key) catch null else null;
+    const host = servers_module.hostOf(address);
+    var detail: []const u8 = if (servers.signedIn(i)) host else translated("Signed out");
+    var waiting = false;
+    if (serverCopy(address)) |s| {
+        var db: [512]u8 = undefined;
+        syncing.check(s.name, siteDir(&db, s.name), s.live, nowMs(), false);
+        const state = syncing.stateOf(s.name) orelse .checking;
+        waiting = state == .waiting and syncing.reviewOf(s.name) != null;
+        if (servers.signedIn(i)) detail = sharedDetail(s, state, a.alloc(u8, 128) catch return);
     }
+    items.append(gpa, .{
+        .name = host,
+        .detail = detail,
+        .kind = .server,
+        .running = servers.signedIn(i),
+        .changed = waiting,
+        .thumb = thumb,
+    }) catch return;
+    item_refs.append(gpa, .{
+        .server = i,
+    }) catch {};
 }
 
 fn serverMenu() []const home.MenuItem {
@@ -2050,8 +2107,10 @@ fn actServer(i: usize, tag: u32) void {
 fn openServerTab(i: usize) void {
     if (i >= servers.list.items.len) return;
     const address = servers.list.items[i];
-    openProjectTab(servers_module.hostOf(address), "", address, "");
-    if (projectTabOf("", address)) |k| tabs.items[k].project.server = true;
+    // Its copy on this Mac, when there is one, is the tab's folder, as a shared site's is.
+    const folder = if (serverCopy(address)) |s| s.name else "";
+    openProjectTab(servers_module.hostOf(address), folder, address, "");
+    if (projectTabOf(folder, address)) |k| tabs.items[k].project.server = true;
     redrawAll();
 }
 
@@ -3439,8 +3498,11 @@ fn projectPage(i: usize) project.State {
     const size = window.size();
     const local = if (pt.folder.len > 0) sites.find(pt.folder) else null;
     const kind: home.Kind = if (pt.server) .server else if (local != null and pt.live.len > 0) .both else if (local != null) .local else .cloud;
+    // A shared site's copy, or a self-hosted site's: kept as the site is, its work sent for
+    // review.
+    const copy = local != null and pt.live.len > 0;
     var state: syncing.State = .checking;
-    if (kind == .both) {
+    if (copy) {
         var db: [512]u8 = undefined;
         syncing.check(pt.folder, siteDir(&db, pt.folder), pt.live, nowMs(), false);
         state = syncing.stateOf(pt.folder) orelse .checking;
@@ -3454,7 +3516,7 @@ fn projectPage(i: usize) project.State {
         const key = thumbs.key(&kb, appThumbName(&nb, pt.folder, app.name));
         thumb.* = if (key) |k| a.dupe(u8, k) catch null else null;
     }
-    const waiting = kind == .both and state == .waiting and syncing.reviewOf(pt.folder) != null;
+    const waiting = copy and state == .waiting and syncing.reviewOf(pt.folder) != null;
     // A site on this Mac says where it stands against the Publr Cloud runs.
     const standing = if (kind == .local) local.?.standing else null;
     const version_callout: project.Callout = if (standing) |st| switch (st.state) {
@@ -3470,14 +3532,17 @@ fn projectPage(i: usize) project.State {
         .name = t.name,
         .kind = kind,
         .status = switch (kind) {
-            .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}),
+            .both => syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}, false),
             .local => if (local.?.running) translated("Running on this Mac") else translated("Stopped"),
             .cloud => translated("Live on Cloud"),
-            .server => translated("Self hosted"),
+            .server => if (copy)
+                syncing.labelOf(pt.folder, state, a.alloc(u8, 128) catch &.{}, true)
+            else
+                translated("Self hosted"),
         },
         .running = if (kind == .local) local.?.running else state != .failed,
-        .changed = kind == .both and (state == .unsent or state == .waiting),
-        .callout = if (kind != .both) version_callout else switch (state) {
+        .changed = copy and (state == .unsent or state == .waiting),
+        .callout = if (!copy) version_callout else switch (state) {
             // Agents' work goes up as a review; nobody sends a shared site's copy by hand.
             .unsent => .none,
             .waiting => if (waiting) .waiting else .none,
@@ -3526,6 +3591,7 @@ fn clickProject(i: usize, target: project.Target) void {
         .none, .outside => {},
         .more => pt.menu_open = !was_open,
         .clone => startClone(pt),
+        .work => workOn(pt),
         .finder => showInFinder(pt.folder),
         .copy_path => {
             copyPath(pt.folder);
@@ -3616,6 +3682,8 @@ const RemoteJob = struct {
     live: []const u8,
     /// Cloud's one-time sign-on token, when the job signs in first; empty when it need not.
     sign_on: []const u8,
+    /// A self-hosted site: its sign-in is the command's alone, never Cloud's.
+    server: bool,
     arena: std.heap.ArenaAllocator,
     /// Null when they could not be read.
     apps: ?[]const project.App = null,
@@ -3633,7 +3701,7 @@ const RemoteJob = struct {
             }) catch {};
         }
         const token = remote.tokenFor(io, a, env_map, self.live);
-        if (token == null and self.sign_on.len == 0 and cloud.token != null) {
+        if (token == null and self.sign_on.len == 0 and cloud.token != null and !self.server) {
             self.needs_sign_in = true;
             return platform.runOnMain(self, finished);
         }
@@ -3719,6 +3787,11 @@ const RemoteJob = struct {
                     if (remoteTab(self.live)) |pt| becameLocal(pt);
                 }
                 moveEnded(self.live, .down, if (self.ok) null else if (self.line.len > 0) self.line else translated("Clone failed"));
+                // Work on it cloned it: the copy goes to the agent now.
+                const pt = remoteTab(self.live) orelse return redrawAll();
+                if (self.ok and pt.work_after_clone and pt.folder.len > 0) {
+                    handOff(pt);
+                }
             },
         }
         redrawAll();
@@ -3736,6 +3809,7 @@ fn startRemote(kind: RemoteKind, live: []const u8, sign_on: []const u8) void {
         .kind = kind,
         .live = gpa.dupe(u8, live) catch return gpa.destroy(job),
         .sign_on = gpa.dupe(u8, sign_on) catch return gpa.destroy(job),
+        .server = servers.find(live) != null,
         .arena = .init(gpa),
     };
     platform.spawn(RemoteJob.run, .{job}) catch return;
@@ -3782,6 +3856,50 @@ fn startClone(pt: *ProjectTab) void {
         .phase = .packing,
     };
     startRemote(.clone, pt.live, "");
+}
+
+// Work on it: a self-hosted site's copy on this Mac handed to the person's agent. Without a
+// copy, the site is cloned first (its progress on the dashboard), then handed over.
+
+fn workOn(pt: *ProjectTab) void {
+    std.debug.assert(pt.live.len > 0);
+    if (pt.folder.len > 0) return handOff(pt);
+    pt.work_after_clone = true;
+    startClone(pt);
+}
+
+/// The agent Work on it hands a copy to: the one the welcome's Build chose, else the first
+/// tool with Publr added, else the first one on this Mac.
+fn workTool() ?ai_tools.Tool {
+    const list = builders();
+    if (builder) |b| if (std.mem.indexOfScalar(ai_tools.Tool, list, b) != null) return b;
+    if (list.len > 0) return list[0];
+    for (handoff.tools) |t| if (tools.status[@backingInt(t)] == .found) return t;
+    return null;
+}
+
+/// The copy's folder to the agent, with the first prompt saying what the folder is and how
+/// its work reaches the site. With no agent to start, the prompt waits on the clipboard and
+/// the folder opens in Finder.
+fn handOff(pt: *ProjectTab) void {
+    std.debug.assert(pt.folder.len > 0);
+    pt.work_after_clone = false;
+    const a = frame_arena.allocator();
+    const words = "This folder is a copy of {address}. Work here; when a change is ready, " ++
+        "`publr push` sends it to the site as a branch for review.";
+    const prompt = filled(a, translated(words), .{
+        .address = hostOf(pt.live),
+    }) catch return;
+    const folder = sites.folderOf(pt.folder);
+    if (folder.len == 0) return;
+    if (workTool()) |tool| {
+        var cb: [1100]u8 = undefined;
+        const command = tools.commandPath(tool, &cb) orelse "";
+        if (handoff.start(gpa, io, env_map, tool, command, folder, prompt)) return;
+        std.debug.print("desktop: could not start {s} in {s}\n", .{ tool.name(), folder });
+    }
+    platform.setClipboardText(prompt);
+    showInFinder(pt.folder);
 }
 
 /// Home's refresh, Command-R where Desktop draws: the sites on this Mac and the Cloud projects

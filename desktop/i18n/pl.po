@@ -881,3 +881,24 @@ msgstr "Nie udało się utworzyć projektu."
 
 msgid "The project could not be made. Try again, or take the dashboard."
 msgstr "Nie udało się utworzyć projektu. Spróbuj ponownie albo przejdź do pulpitu."
+
+msgid "Work on it"
+msgstr "Pracuj nad nim"
+
+msgid "This folder is a copy of {address}. Work here; when a change is ready, `publr push` sends it to the site as a branch for review."
+msgstr "Ten folder to kopia {address}. Pracuj tutaj; gdy zmiana będzie gotowa, `publr push` wyśle ją do strony jako gałąź do przeglądu."
+
+msgid "Updating from the site…"
+msgstr "Aktualizowanie ze strony…"
+
+msgid "Changes not on the site yet"
+msgstr "Zmiany jeszcze nie na stronie"
+
+msgid "Sending to the site…"
+msgstr "Wysyłanie do strony…"
+
+msgid "Couldn’t reach the site"
+msgstr "Brak połączenia ze stroną"
+
+msgid "Can’t reach the site"
+msgstr "Brak połączenia ze stroną"

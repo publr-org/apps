@@ -100,6 +100,9 @@ pub const Target = union(enum) {
     more,
     /// "Clone to this Mac", for a project only on Cloud.
     clone,
+    /// "Work on it", for a self-hosted site: its copy here (cloned first when there is none)
+    /// handed to the person's agent.
+    work,
     rare: Rare,
     /// Outside the open menu: closes it.
     outside,
@@ -247,8 +250,16 @@ fn siteRect(s: State, u: *ui.Ui) ui.Rect {
     };
 }
 
+/// The header's first button: Clone to this Mac for a project only on Cloud, Work on it for a
+/// self-hosted site; Cloning… while either clones.
 fn cloneLabel(s: State) []const u8 {
-    return if (moveRunning(s)) translated("Cloning\u{2026}") else translated("Clone to this Mac");
+    if (moveRunning(s)) return translated("Cloning\u{2026}");
+    return if (s.kind == .server) translated("Work on it") else translated("Clone to this Mac");
+}
+
+/// Whether the header has that first button.
+fn cloneShown(s: State) bool {
+    return s.kind == .cloud or s.kind == .server;
 }
 
 fn cloneRect(s: State, u: *ui.Ui) ui.Rect {
@@ -590,11 +601,23 @@ pub fn maxScroll(s: State, u: *ui.Ui) f32 {
 
 fn rareList(s: State, out: *[7]Rare) []const Rare {
     var n: usize = 0;
-    // A self-hosted site is its owner's: Desktop lists it and opens it, nothing more.
+    // A self-hosted site is its owner's: Desktop lists it and opens it, nothing more; its
+    // copy on this Mac, when there is one, shows in Finder and goes as a shared site's does.
     if (s.kind == .server) {
-        out[0] = .copy_address;
-        out[1] = .sign_out;
-        return out[0..2];
+        out[n] = .copy_address;
+        n += 1;
+        if (s.folder.len > 0) {
+            out[n] = .finder;
+            out[n + 1] = .copy_path;
+            n += 2;
+        }
+        out[n] = .sign_out;
+        n += 1;
+        if (s.folder.len > 0 and !moveRunning(s)) {
+            out[n] = .remove;
+            n += 1;
+        }
+        return out[0..n];
     }
     if (!moveRunning(s)) {
         out[n] = .rename;
@@ -658,7 +681,9 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     if (moreRect(s).contains(x, y)) return .more;
     if (adminRect(s, u).contains(x, y)) return .admin;
     if (siteRect(s, u).contains(x, y)) return .site;
-    if (s.kind == .cloud and !moveRunning(s) and cloneRect(s, u).contains(x, y)) return .clone;
+    if (cloneShown(s) and !moveRunning(s) and cloneRect(s, u).contains(x, y)) {
+        return if (s.kind == .server) .work else .clone;
+    }
     if (addressRect(s, u).contains(x, y)) return .address;
     if (s.move) |m| switch (m.phase) {
         .ready => {
@@ -754,7 +779,7 @@ fn picture(u: *ui.Ui, t: *const Theme, r: ui.Rect, key: ?[]const u8, radius: f32
 
 fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
     const x = contentX(s);
-    const site = if (s.kind == .cloud) cloneRect(s, u) else siteRect(s, u);
+    const site = if (cloneShown(s)) cloneRect(s, u) else siteRect(s, u);
     try u.text(.{
         .x = x,
         .y = headTop(s),
@@ -792,7 +817,10 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
         .h = 1,
     }, t.text2, 0);
 
-    if (s.kind == .cloud) try secondary(u, t, site, cloneLabel(s), same(s.hover, .clone));
+    if (cloneShown(s)) {
+        const first = same(s.hover, .clone) or same(s.hover, .work);
+        try secondary(u, t, site, cloneLabel(s), first);
+    }
     try secondary(u, t, siteRect(s, u), siteLabel(s), same(s.hover, .site));
     const admin = adminRect(s, u);
     var fill = t.primary;
@@ -884,7 +912,10 @@ fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
         .unsent => translated("Changes not on Cloud"),
         .waiting => translated("Waiting for review"),
         .local_only, .update_out => s.callout_title,
-        .failed, .none => if (s.failed_why.len > 0) s.failed_why else translated("Can\u{2019}t reach Cloud"),
+        .failed, .none => if (s.failed_why.len > 0) s.failed_why else if (s.kind == .server)
+            translated("Can\u{2019}t reach the site")
+        else
+            translated("Can\u{2019}t reach Cloud"),
     };
     const text_w = (if (s.callout == .failed) r.x + r.w else calloutButton(s, u).x) - text_x - 16;
     try u.text(.{
