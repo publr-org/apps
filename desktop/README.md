@@ -40,6 +40,16 @@ step. Each start puts the command it carries on
 the PATH, as `cli/install.sh` does (`src/command_line.zig`): `~/.local/bin/publr` a link to it,
 that folder added to `~/.zshrc` or `~/.bashrc` once; a `publr` file already there is kept.
 
+The Publr Chrome extension's side-panel terminal runs on Desktop: while it is open, a
+WebSocket bridge on `ws://127.0.0.1:7342/pty` gives the extension a login shell on a real
+terminal (`src/bridge/`: `server.zig` the sessions and the wire protocol, `websocket.zig`,
+`busy.zig` the "agent is working" signal from OSC 133 marks, `pty.zig` the terminal through
+libc). Only the extension's pinned id (`chrome-extension://pglbjgoogeeiidalmpnbicncmkplpfad`)
+may connect. Shells outlive the side panel for five minutes and end when Desktop quits. The
+zsh startup files that add the marks are written to `shell/zdotdir` in Desktop's support
+folder. A port already taken (an old `publr-companion`) is said in the log and tried again
+every five seconds; `DESKTOP_BRIDGE_PORT` picks another port (tests).
+
 Languages: every word a person sees is marked as Publr marks its own (`translated("…")`,
 `translated_count`, `translated_in`; `src/i18n.zig`), and each language is a PO file,
 `i18n/<code>.po`, read with Publr's catalogue. `zig run ../../publr/scripts/i18n.zig -- src`

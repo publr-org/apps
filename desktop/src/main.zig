@@ -22,6 +22,7 @@ const settings = @import("settings.zig");
 const command_line = @import("command_line.zig");
 const welcome = @import("welcome.zig");
 const handoff = @import("handoff.zig");
+const terminal_bridge = @import("bridge/server.zig");
 const links = @import("links.zig");
 const ai_tools = @import("ai_tools.zig");
 const i18n = @import("i18n.zig");
@@ -323,6 +324,11 @@ pub fn main(init: std.process.Init) !void {
     loadTerminal();
     loadSidebar();
     platform.spawn(command_line.ensure, .{ gpa, io, env }) catch {};
+    // The Publr extension's side-panel terminal: a shell on this Mac, ended as Desktop quits.
+    // `DESKTOP_BRIDGE_PORT`: another port (tests, beside a Desktop that has 7342).
+    terminal_bridge.start(gpa, io, env, support_dir, .{
+        .port = bridgePort(env),
+    });
 
     platform.init(app_name);
     platform.onMenu(null, onMenu);
@@ -3949,9 +3955,10 @@ const StartJob = struct {
     }
 };
 
-/// The sites Desktop started, stopped as it quits.
+/// The sites Desktop started, stopped as it quits, and the terminal bridge's shells ended.
 fn stopStartedHere() void {
     sites.stopStarted();
+    terminal_bridge.stop();
 }
 
 fn signInTab(name: []const u8, web: *platform.WebView) void {
@@ -4549,6 +4556,7 @@ test {
     _ = apps_edit;
     _ = handoff;
     _ = links;
+    _ = terminal_bridge;
 }
 
 // Settings: where sites live, the command in Terminal, and the build every project runs.
@@ -5035,4 +5043,9 @@ fn chooseTerminal(t: terminals.Terminal) void {
     var pb: [1024]u8 = undefined;
     terminals.save(io, terminalPath(&pb), t) catch |e| std.debug.print("desktop: saving the terminal: {t}\n", .{e});
     redrawAll();
+}
+
+fn bridgePort(env: *const std.process.Environ.Map) u16 {
+    const text = env.get("DESKTOP_BRIDGE_PORT") orelse return terminal_bridge.default_port;
+    return std.fmt.parseInt(u16, text, 10) catch terminal_bridge.default_port;
 }
