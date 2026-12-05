@@ -144,6 +144,8 @@ var gpu: platform.gpu.Gpu = undefined;
 var surface: platform.gpu.Surface = undefined;
 var u: *ui.Ui = undefined;
 var thumbs: Thumbs = undefined;
+/// `thumbs` is set up: the window's first focus comes while the window is being made.
+var thumbs_ready = false;
 var theme: *const themes.Theme = &themes.light;
 var theme_forced = false;
 
@@ -400,6 +402,7 @@ pub fn main(init: std.process.Init) !void {
     surface = try gpu.surface(window);
     try u.attachGpu(&gpu, surface.format);
     thumbs = try Thumbs.init(gpa, io, support_dir, window, u, redrawAll);
+    thumbs_ready = true;
     var names: [256][]const u8 = undefined;
     const n = @min(sites.list.items.len, names.len);
     for (sites.list.items[0..n], 0..) |s, i| names[i] = s.name;
@@ -1925,6 +1928,7 @@ var freshened_at: i64 = 0;
 /// started one or changed its pages meanwhile, and the pictures of running sites and of the
 /// open projects' apps taken again. At most once in 20 seconds.
 fn freshenSites() void {
+    if (!thumbs_ready) return;
     const now = Io.Clock.real.now(io).toSeconds();
     if (now - freshened_at < 20) return;
     freshened_at = now;
