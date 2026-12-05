@@ -1,52 +1,27 @@
-//! A project's own tab. A sidebar holds the project: its name and whether this Mac is in
-//! step, a card for its Overview and one for each app (its site's preview, or a placeholder
-//! of the same size), and the admin at its foot. Overview is drawn here, as Cloud's project
-//! page is laid out: the header with the admin, the one thing that needs the person now (if
-//! anything), the apps as cards, the details. An app's site and the admin open beside the
-//! sidebar, in the tab's web view. Rare things wait in the header's "more" menu.
-//! Layout and hit testing together, so what is drawn is what answers the mouse.
+//! A project's own tab: its dashboard, laid out as Cloud's project page is. The header with
+//! the name and state, View site and Open admin (both open in the person's browser) and the
+//! "more" menu; the one thing that needs the person now (if anything), or a move of the
+//! project going on (Clone to this Mac, Share on Cloud) in the same place; the apps as cards;
+//! the details. A tab never shows a page of the site. Layout and hit testing together, so
+//! what is drawn is what answers the mouse.
 
 const std = @import("std");
 const ui = @import("ui");
 const icons = @import("publr_icons");
 const home = @import("home.zig");
+const moving = @import("move.zig");
 const Theme = @import("theme.zig").Theme;
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 const centred = @import("bar.zig").centred;
-
-pub const sidebar_width: f32 = 272;
-/// Folded: a strip of icons, a picture per app.
-pub const sidebar_folded: f32 = 64;
-
-pub fn sidebarWidth(folded: bool) f32 {
-    return if (folded) sidebar_folded else sidebar_width;
-}
-
-fn sideW(s: State) f32 {
-    return sidebarWidth(s.folded);
-}
-
-/// Project home's row, and the apps' label under it.
-const home_row: f32 = 36;
-const apps_label: f32 = 30;
-/// A folded sidebar's buttons and app pictures.
-const folded_tile: f32 = 40;
-const folded_gap: f32 = 4;
-/// Over the site or admin: where the page is (this Mac or Cloud), its address, and Open in
-/// browser. The web view lies under it.
-pub const address_bar_height: f32 = 44;
-const side_pad: f32 = 14;
-const side_head: f32 = 76;
-/// A sidebar card's picture: the top of the site, wider than tall.
-const side_thumb_ratio: f32 = 0.52;
-const side_label: f32 = 38;
-const side_gap: f32 = 12;
+const empty = @import("empty.zig");
 
 const content_max: f32 = 1080;
 const pad: f32 = 40;
 const button_height: f32 = 36;
 const callout_height: f32 = 64;
+/// A move going on: its step, bytes and time, a bar, and every step in a row.
+const move_height: f32 = 116;
 const card_min: f32 = 260;
 const card_gap: f32 = 20;
 const card_thumb_ratio: f32 = 0.56;
@@ -67,14 +42,6 @@ pub const App = struct {
     mount: []const u8 = "/",
 };
 
-/// What the tab shows beside the sidebar.
-pub const Page = union(enum) {
-    overview,
-    admin,
-    site,
-    app: usize,
-};
-
 /// The rare things, in the "more" menu.
 pub const Rare = enum {
     rename,
@@ -86,6 +53,10 @@ pub const Rare = enum {
     make_compatible,
     dashboard,
     remove,
+    /// A self-hosted site's address, to the clipboard.
+    copy_address,
+    /// A self-hosted site: this computer signed out there, the site forgotten here.
+    sign_out,
 
     fn label(r: Rare) []const u8 {
         return switch (r) {
@@ -97,6 +68,8 @@ pub const Rare = enum {
             .make_compatible => translated("Convert to regular build\u{2026}"),
             .dashboard => translated("Open in Cloud dashboard"),
             .remove => translated("Remove from this Mac"),
+            .copy_address => translated("Copy address"),
+            .sign_out => translated("Sign out"),
         };
     }
 
@@ -110,42 +83,43 @@ pub const Rare = enum {
             .make_compatible => icons.sync,
             .dashboard => icons.globe,
             .remove => icons.trash,
+            .copy_address => icons.copy,
+            .sign_out => icons.logout,
         };
     }
 };
 
 pub const Target = union(enum) {
     none,
-    /// A sidebar card or row: the page it opens.
-    side: Page,
+    /// Open admin, in the header or once a move is done: the admin in the browser.
     admin,
+    /// View site, in the header or once a move is done: the site in the browser.
     site,
     /// The address in the header: opens the site too.
     address,
     more,
     /// "Clone to this Mac", for a project only on Cloud.
     clone,
+    /// "Work on it", for a self-hosted site: its copy here (cloned first when there is none)
+    /// handed to the person's agent.
+    work,
     rare: Rare,
     /// Outside the open menu: closes it.
     outside,
     /// The callout's action: send the work, or open its review.
     callout,
-    /// An app's card on Overview.
+    /// A move that stopped: Try again.
+    retry,
+    /// The apps that could not be read: Open admin, as the header's.
+    apps_admin,
+    /// An app's card: the app in the browser.
     app: usize,
     finder,
     /// The folder's path to the clipboard, to open it in Terminal.
     copy_path,
-    /// The page shown (the site, on Overview), in the person's browser.
-    open_browser,
-    /// The sidebar folded to a strip, or unfolded.
-    fold,
     /// An app card's Edit (its name and path) and Remove.
     edit_app: usize,
     remove_app: usize,
-    /// The address bar's Back, Forward and Reload.
-    back,
-    forward,
-    reload,
     /// Advanced, at the details' foot: fold or unfold it.
     advanced,
     /// Under Advanced: a build of Publr for this project, or its own version again.
@@ -190,28 +164,21 @@ pub const State = struct {
     shared_build: []const u8 = "",
     /// Advanced is unfolded.
     advanced: bool = false,
-    /// Being cloned to this Mac now.
-    cloning: bool = false,
+    /// A move of the project going on, or just ended (Clone to this Mac, Share on Cloud):
+    /// drawn in the callout's place.
+    move: ?moving.State = null,
     /// Its apps are being asked of the Publr it lives on: placeholder cards meanwhile.
     apps_loading: bool = false,
+    /// Its apps could not be read from where it lives (a proxy's sign-in in front of it, say).
+    apps_unread: bool = false,
     apps: []const App,
     /// Each app's picture in the `ui`, by the apps' order; null where there is none yet.
     app_thumbs: []const ?[]const u8,
     menu_open: bool,
     /// The folder's path was just copied: its button says so.
     copied: bool = false,
-    /// The address the site or admin page is at, for the address bar.
-    location: []const u8 = "",
-    /// The sidebar is folded to a strip.
-    folded: bool = false,
-    /// The page is one of the project's own (not a page elsewhere a link loaded).
-    own_page: bool = true,
-    /// The view's history has a page before this one, or after it.
-    can_back: bool = false,
-    can_forward: bool = false,
-    /// How far Overview is scrolled.
+    /// How far the dashboard is scrolled.
     scroll: f32,
-    page: Page,
     hover: Target,
 };
 
@@ -223,8 +190,10 @@ fn same(a: Target, b: Target) bool {
     return std.meta.eql(a, b);
 }
 
-fn samePage(a: Page, b: Page) bool {
-    return std.meta.eql(a, b);
+/// A move is going on: what would start another, or change the project under it, waits.
+fn moveRunning(s: State) bool {
+    const m = s.move orelse return false;
+    return m.running();
 }
 
 const button_text: ui.TextStyle = .{
@@ -232,68 +201,14 @@ const button_text: ui.TextStyle = .{
     .weight = 500,
 };
 
-// The sidebar.
-
-/// The sidebar's places: Project home (`k` 0), a row; then each app, a card (a picture, when
-/// folded).
-fn sideCardRect(s: State, k: usize) ui.Rect {
-    if (s.folded) {
-        // The fold button, Project home, a line, then the apps: one size, one gap.
-        const line: f32 = if (k == 0) 0 else folded_gap + 1;
-        return .{
-            .x = (sidebar_folded - folded_tile) / 2,
-            .y = foldRect(s).y + (folded_tile + folded_gap) * @as(f32, @floatFromInt(k + 1)) + line,
-            .w = folded_tile,
-            .h = folded_tile,
-        };
-    }
-    const w = sidebar_width - 2 * side_pad;
-    if (k == 0) return .{
-        .x = side_pad - 4,
-        .y = s.top + side_head,
-        .w = w + 8,
-        .h = home_row,
-    };
-    const h = w * side_thumb_ratio + side_label;
-    return .{
-        .x = side_pad,
-        .y = s.top + side_head + home_row + apps_label + (h + side_gap) * @as(f32, @floatFromInt(k - 1)),
-        .w = w,
-        .h = h,
-    };
-}
-
-/// The button that folds the sidebar or unfolds it.
-fn foldRect(s: State) ui.Rect {
-    if (s.folded) return .{
-        .x = (sidebar_folded - folded_tile) / 2,
-        .y = s.top + (sidebar_folded - folded_tile) / 2,
-        .w = folded_tile,
-        .h = folded_tile,
-    };
-    const size: f32 = 28;
-    return .{
-        .x = sidebar_width - side_pad - size,
-        .y = s.top + 16,
-        .w = size,
-        .h = size,
-    };
-}
-
-/// The sidebar's cards: Overview, then each app.
-fn sidePage(k: usize) Page {
-    return if (k == 0) .overview else .{ .app = k - 1 };
-}
-
-// Overview's layout, top to bottom, beside the sidebar.
+// The layout, top to bottom.
 
 fn contentX(s: State) f32 {
-    const room = s.width - sideW(s);
-    return sideW(s) + @max(pad, (room - content_max) / 2);
+    return @max(pad, (s.width - content_max) / 2);
 }
 
 fn contentWidth(s: State) f32 {
-    return @min(content_max, s.width - sideW(s) - 2 * pad);
+    return @min(content_max, s.width - 2 * pad);
 }
 
 fn headTop(s: State) f32 {
@@ -321,7 +236,7 @@ fn adminRect(s: State, u: *ui.Ui) ui.Rect {
 }
 
 fn siteLabel(s: State) []const u8 {
-    return if (s.kind == .local) translated("View site") else translated("View live site");
+    return if (s.kind == .local or s.kind == .server) translated("View site") else translated("View live site");
 }
 
 fn siteRect(s: State, u: *ui.Ui) ui.Rect {
@@ -335,17 +250,20 @@ fn siteRect(s: State, u: *ui.Ui) ui.Rect {
     };
 }
 
+/// The header's first button: Clone to this Mac for a project only on Cloud, Work on it for a
+/// self-hosted site; Cloning… while either clones.
 fn cloneLabel(s: State) []const u8 {
-    return if (s.cloning) translated("Cloning\u{2026}") else translated("Clone to this Mac");
+    if (moveRunning(s)) return translated("Cloning\u{2026}");
+    return if (s.kind == .server) translated("Work on it") else translated("Clone to this Mac");
 }
 
-fn browserLabel() []const u8 {
-    return translated("Open in browser");
+/// Whether the header has that first button.
+fn cloneShown(s: State) bool {
+    return s.kind == .cloud or s.kind == .server;
 }
 
-/// Open in browser, its icon before its label.
-fn browserRect(s: State, u: *ui.Ui) ui.Rect {
-    const w = u.measure(browserLabel(), button_text) + 32 + 22;
+fn cloneRect(s: State, u: *ui.Ui) ui.Rect {
+    const w = u.measure(cloneLabel(s), button_text) + 32;
     const site = siteRect(s, u);
     return .{
         .x = site.x - 8 - w,
@@ -355,20 +273,10 @@ fn browserRect(s: State, u: *ui.Ui) ui.Rect {
     };
 }
 
-fn cloneRect(s: State, u: *ui.Ui) ui.Rect {
-    const w = u.measure(cloneLabel(s), button_text) + 32;
-    const site = browserRect(s, u);
-    return .{
-        .x = site.x - 8 - w,
-        .y = site.y,
-        .w = w,
-        .h = button_height,
-    };
-}
-
 /// Whether the line under the name says the state: not when a sync callout says it at length
-/// (a version callout says something else).
+/// (a version callout says something else, and a move takes the callout's place).
 fn statusShown(s: State) bool {
+    if (s.move != null) return true;
     return switch (s.callout) {
         .none, .local_only, .update_out => true,
         .unsent, .waiting, .failed => false,
@@ -390,17 +298,49 @@ fn headBottom(s: State) f32 {
     return headTop(s) + 92;
 }
 
+/// Something shows under the header: a move, or the callout.
+fn calloutShown(s: State) bool {
+    return s.move != null or s.callout != .none;
+}
+
 fn calloutRect(s: State) ui.Rect {
     return .{
         .x = contentX(s),
         .y = headBottom(s),
         .w = contentWidth(s),
-        .h = callout_height,
+        .h = if (moveRunning(s)) move_height else callout_height,
     };
 }
 
 fn appsTop(s: State) f32 {
-    return headBottom(s) + (if (s.callout == .none) @as(f32, 0) else callout_height + 32);
+    return headBottom(s) + (if (calloutShown(s)) calloutRect(s).h + 32 else 0);
+}
+
+/// A move's buttons at the callout's right end: Open admin, and View site before it, once it
+/// is done; Try again once it stopped.
+fn moveButton(s: State, u: *ui.Ui, label: []const u8, right: f32) ui.Rect {
+    const r = calloutRect(s);
+    const w = u.measure(label, button_text) + 32;
+    return .{
+        .x = right - w,
+        .y = r.y + (r.h - 32) / 2,
+        .w = w,
+        .h = 32,
+    };
+}
+
+fn doneAdminRect(s: State, u: *ui.Ui) ui.Rect {
+    const r = calloutRect(s);
+    return moveButton(s, u, translated("Open admin"), r.x + r.w - 14);
+}
+
+fn doneSiteRect(s: State, u: *ui.Ui) ui.Rect {
+    return moveButton(s, u, siteLabel(s), doneAdminRect(s, u).x - 8);
+}
+
+fn retryRect(s: State, u: *ui.Ui) ui.Rect {
+    const r = calloutRect(s);
+    return moveButton(s, u, translated("Try again"), r.x + r.w - 14);
 }
 
 fn columns(s: State) usize {
@@ -463,15 +403,45 @@ fn cardsShown(s: State) usize {
     return if (s.apps_loading) loading_cards else s.apps.len;
 }
 
-fn detailsTop(s: State) f32 {
-    const lines = (@max(cardsShown(s), 1) + columns(s) - 1) / columns(s);
+fn detailsTop(s: State, u: *ui.Ui) f32 {
+    // No cards: the empty state takes their place.
+    if (cardsShown(s) == 0) return appsTop(s) + 56 + empty.height(u, emptyApps(s), contentWidth(s)) + 28;
+    const lines = (cardsShown(s) + columns(s) - 1) / columns(s);
     return appsTop(s) + 56 + (cardHeight(s) + card_gap) * @as(f32, @floatFromInt(lines)) + 28;
 }
 
-fn detailRow(s: State, k: usize) ui.Rect {
+/// What shows in place of the app cards when there are none, or none could be read.
+fn emptyApps(s: State) empty.State {
+    if (s.apps_unread) return .{
+        .icon = icons.alert_triangle,
+        .title = translated("Desktop couldn\u{2019}t read its apps"),
+        .description = translated("Something in front of the site, a sign-in or a proxy, answered instead."),
+        .action = translated("Open admin"),
+        .primary = false,
+        .compact = true,
+        .hovered = same(s.hover, .apps_admin),
+    };
+    return .{
+        .icon = icons.layout_grid,
+        .title = translated("No apps yet"),
+        .description = if (s.folder.len > 0) translated("Each folder in the project\u{2019}s apps folder is an app, and shows up here.") else translated("Apps added to the site show up here."),
+        .compact = true,
+    };
+}
+
+fn emptyAppsRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = detailsTop(s) + 56 + row_height * @as(f32, @floatFromInt(k)),
+        .y = appsTop(s) + 56,
+        .w = contentWidth(s),
+        .h = empty.height(u, emptyApps(s), contentWidth(s)),
+    };
+}
+
+fn detailRow(s: State, u: *ui.Ui, k: usize) ui.Rect {
+    return .{
+        .x = contentX(s),
+        .y = detailsTop(s, u) + 56 + row_height * @as(f32, @floatFromInt(k)),
         .w = contentWidth(s),
         .h = row_height,
     };
@@ -490,11 +460,11 @@ fn details(s: State, out: *[5]Detail) []const Detail {
     };
     n += 1;
     out[n] = .{
-        .label = if (s.kind == .local) translated("Address") else translated("Live address"),
+        .label = if (s.kind == .local or s.kind == .server) translated("Address") else translated("Live address"),
         .value = hostOf(s.address),
     };
     n += 1;
-    if (s.kind != .local) {
+    if (s.kind == .cloud or s.kind == .both) {
         out[n] = .{
             .label = translated("Cloud space"),
             .value = if (s.space.len > 0) s.space else "\u{2014}",
@@ -532,7 +502,7 @@ fn copyRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
 }
 
 fn finderRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
-    const r = detailRow(s, list.len - 1);
+    const r = detailRow(s, u, list.len - 1);
     const w = u.measure(translated("Show in Finder"), button_text) + 4;
     return .{
         .x = r.x + r.w - w,
@@ -544,44 +514,44 @@ fn finderRect(s: State, u: *ui.Ui, list: []const Detail) ui.Rect {
 
 // Advanced: a fold at the details' foot, for local projects; the build of Publr it runs.
 
-fn lastDetailBottom(s: State) f32 {
+fn lastDetailBottom(s: State, u: *ui.Ui) f32 {
     var list: [5]Detail = undefined;
-    const last = detailRow(s, details(s, &list).len - 1);
+    const last = detailRow(s, u, details(s, &list).len - 1);
     return last.y + last.h;
 }
 
-fn advancedRect(s: State) ui.Rect {
+fn advancedRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s) - 8,
-        .y = lastDetailBottom(s) + 16,
+        .y = lastDetailBottom(s, u) + 16,
         .w = contentWidth(s) + 16,
         .h = 32,
     };
 }
 
 /// The fold's first line, under its row.
-fn advancedTop(s: State) f32 {
-    const a = advancedRect(s);
+fn advancedTop(s: State, u: *ui.Ui) f32 {
+    const a = advancedRect(s, u);
     return a.y + a.h + 8;
 }
 
 /// The chosen build's path box, when the fold says one.
-fn buildRect(s: State) ui.Rect {
+fn buildRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = advancedTop(s) + 24,
+        .y = advancedTop(s, u) + 24,
         .w = contentWidth(s),
         .h = 32,
     };
 }
 
 /// The fold's buttons: under the path when a build is chosen, else under the version.
-fn buttonsTop(s: State) f32 {
+fn buttonsTop(s: State, u: *ui.Ui) f32 {
     if (s.own_build.len > 0 or s.shared_build.len > 0) {
-        const b = buildRect(s);
+        const b = buildRect(s, u);
         return b.y + b.h + 12;
     }
-    return advancedTop(s) + 30;
+    return advancedTop(s, u) + 30;
 }
 
 fn chooseBuildLabel() []const u8 {
@@ -591,7 +561,7 @@ fn chooseBuildLabel() []const u8 {
 fn chooseBuildRect(s: State, u: *ui.Ui) ui.Rect {
     return .{
         .x = contentX(s),
-        .y = buttonsTop(s),
+        .y = buttonsTop(s, u),
         .w = u.measure(chooseBuildLabel(), button_text) + 32,
         .h = 32,
     };
@@ -612,30 +582,48 @@ fn usePinLabel(s: State, buf: []u8) []const u8 {
     return i18n.fill(buf, translated("Use Publr {version}"), .{ .version = s.pin });
 }
 
-/// Where Overview's last line ends: the details' foot, or the open fold's buttons.
-fn overviewBottom(s: State) f32 {
-    if (s.folder.len == 0) return lastDetailBottom(s);
+/// Where the dashboard's last line ends: the details' foot, or the open fold's buttons.
+fn dashboardBottom(s: State, u: *ui.Ui) f32 {
+    if (s.folder.len == 0) return lastDetailBottom(s, u);
     if (!s.advanced) {
-        const a = advancedRect(s);
+        const a = advancedRect(s, u);
         return a.y + a.h;
     }
-    return buttonsTop(s) + 32;
+    return buttonsTop(s, u) + 32;
 }
 
-/// How far Overview scrolls: to the last detail's foot.
-pub fn maxScroll(s: State) f32 {
+/// How far the dashboard scrolls: to the last detail's foot.
+pub fn maxScroll(s: State, u: *ui.Ui) f32 {
     var at_top = s;
     at_top.scroll = 0;
-    return @max(0, overviewBottom(at_top) + pad - s.height);
+    return @max(0, dashboardBottom(at_top, u) + pad - s.height);
 }
 
 fn rareList(s: State, out: *[7]Rare) []const Rare {
     var n: usize = 0;
-    if (!s.cloning) {
+    // A self-hosted site is its owner's: Desktop lists it and opens it, nothing more; its
+    // copy on this Mac, when there is one, shows in Finder and goes as a shared site's does.
+    if (s.kind == .server) {
+        out[n] = .copy_address;
+        n += 1;
+        if (s.folder.len > 0) {
+            out[n] = .finder;
+            out[n + 1] = .copy_path;
+            n += 2;
+        }
+        out[n] = .sign_out;
+        n += 1;
+        if (s.folder.len > 0 and !moveRunning(s)) {
+            out[n] = .remove;
+            n += 1;
+        }
+        return out[0..n];
+    }
+    if (!moveRunning(s)) {
         out[n] = .rename;
         n += 1;
     }
-    if (s.kind == .cloud and !s.cloning) {
+    if (s.kind == .cloud and !moveRunning(s)) {
         out[n] = .clone;
         n += 1;
     }
@@ -644,7 +632,7 @@ fn rareList(s: State, out: *[7]Rare) []const Rare {
         out[n + 1] = .copy_path;
         n += 2;
     }
-    if (s.kind == .local) {
+    if (s.kind == .local and !moveRunning(s)) {
         out[n] = if (s.local_only) .make_compatible else .deploy;
         n += 1;
     }
@@ -683,34 +671,31 @@ fn menuItemRect(s: State, list: []const Rare, k: usize) ui.Rect {
 
 pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     if (y < s.top) return .none;
-    if (s.menu_open and s.page == .overview) {
+    if (s.menu_open) {
         var list: [7]Rare = undefined;
         const rare = rareList(s, &list);
         for (rare, 0..) |r, k| if (menuItemRect(s, rare, k).contains(x, y)) return .{ .rare = r };
         if (menuRect(s, rare.len).contains(x, y)) return .none;
         return .outside;
     }
-    if (x < sideW(s)) {
-        if (foldRect(s).contains(x, y)) return .fold;
-        for (0..s.apps.len + 1) |k| if (sideCardRect(s, k).contains(x, y)) return .{ .side = sidePage(k) };
-        return .none;
-    }
-    if (s.page != .overview) {
-        if (barAdminRect(s, u).contains(x, y)) return .{ .side = .admin };
-        if (s.can_back and backRect(s).contains(x, y)) return .back;
-        if (s.can_forward and forwardRect(s).contains(x, y)) return .forward;
-        if (reloadRect(s).contains(x, y)) return .reload;
-        return if (barBrowserRect(s, u).contains(x, y)) .open_browser else .none;
-    }
     if (moreRect(s).contains(x, y)) return .more;
-    if (browserRect(s, u).contains(x, y)) return .open_browser;
     if (adminRect(s, u).contains(x, y)) return .admin;
     if (siteRect(s, u).contains(x, y)) return .site;
-    if (s.kind == .cloud and !s.cloning and cloneRect(s, u).contains(x, y)) return .clone;
+    if (cloneShown(s) and !moveRunning(s) and cloneRect(s, u).contains(x, y)) {
+        return if (s.kind == .server) .work else .clone;
+    }
     if (addressRect(s, u).contains(x, y)) return .address;
-    if (s.callout != .none and s.callout != .failed) {
+    if (s.move) |m| switch (m.phase) {
+        .ready => {
+            if (doneAdminRect(s, u).contains(x, y)) return .admin;
+            if (doneSiteRect(s, u).contains(x, y)) return .site;
+        },
+        .failed => if (retryRect(s, u).contains(x, y)) return .retry,
+        else => {},
+    } else if (s.callout != .none and s.callout != .failed) {
         if (calloutButton(s, u).contains(x, y)) return .callout;
     }
+    if (cardsShown(s) == 0 and empty.hit(u, emptyAppsRect(s, u), emptyApps(s), x, y)) return .apps_admin;
     for (0..s.apps.len) |k| {
         if (appEditRect(s, u, k).contains(x, y)) return .{ .edit_app = k };
         if (appRemoveRect(s, u, k).contains(x, y)) return .{ .remove_app = k };
@@ -721,7 +706,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     if (s.folder.len > 0 and finderRect(s, u, shown).contains(x, y)) return .finder;
     if (s.folder.len > 0 and copyRect(s, u, shown).contains(x, y)) return .copy_path;
     if (s.folder.len == 0) return .none;
-    if (advancedRect(s).contains(x, y)) return .advanced;
+    if (advancedRect(s, u).contains(x, y)) return .advanced;
     if (!s.advanced) return .none;
     if (chooseBuildRect(s, u).contains(x, y)) return .choose_build;
     var buf: [64]u8 = undefined;
@@ -730,285 +715,20 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
 }
 
 pub fn draw(u: *ui.Ui, s: State, t: *const Theme) !void {
-    if (s.page == .overview) try drawOverview(u, s, t) else try drawAddressBar(u, s, t);
-    try drawSidebar(u, s, t);
-}
-
-/// A bordered button, its icon before its label.
-fn withIcon(u: *ui.Ui, t: *const Theme, r: ui.Rect, icon: []const u8, label: []const u8, hovered: bool) !void {
-    return withIconOn(u, t, r, icon, label, hovered, false);
-}
-
-/// The same, filled while what it opens shows.
-fn withIconOn(u: *ui.Ui, t: *const Theme, r: ui.Rect, icon: []const u8, label: []const u8, hovered: bool, on: bool) !void {
-    try u.box(r, .{
-        .fill = if (on) t.selected else if (hovered) t.hover else t.bg,
-        .border = t.input,
-        .radius = 8,
-    });
-    try u.icon(.{
-        .x = r.x + 14,
-        .y = r.y + (r.h - 16) / 2,
-        .w = 16,
-        .h = 16,
-    }, icon, t.text);
-    try u.text(.{
-        .x = r.x + 36,
-        .y = r.y,
-        .w = r.w - 50,
-        .h = r.h,
-    }, label, .{
-        .size = button_text.size,
-        .weight = button_text.weight,
-        .color = t.text,
-    });
-}
-
-fn addressBar(s: State) ui.Rect {
-    return .{
-        .x = sideW(s),
-        .y = s.top,
-        .w = s.width - sideW(s),
-        .h = address_bar_height,
-    };
-}
-
-/// Back and Forward, at the address bar's start.
-fn backRect(s: State) ui.Rect {
-    const bar = addressBar(s);
-    return .{
-        .x = bar.x + 8,
-        .y = bar.y + (bar.h - 30) / 2,
-        .w = 30,
-        .h = 30,
-    };
-}
-
-fn forwardRect(s: State) ui.Rect {
-    const back = backRect(s);
-    return .{
-        .x = back.x + back.w + 2,
-        .y = back.y,
-        .w = back.w,
-        .h = back.h,
-    };
-}
-
-fn reloadRect(s: State) ui.Rect {
-    const forward = forwardRect(s);
-    return .{
-        .x = forward.x + forward.w + 2,
-        .y = forward.y,
-        .w = forward.w,
-        .h = forward.h,
-    };
-}
-
-/// Admin, left of Open in browser: the project's admin, chosen while it shows.
-fn barAdminRect(s: State, u: *ui.Ui) ui.Rect {
-    const browser = barBrowserRect(s, u);
-    const w = u.measure(translated("Admin"), button_text) + 36 + 16;
-    return .{
-        .x = browser.x - 8 - w,
-        .y = browser.y,
-        .w = w,
-        .h = browser.h,
-    };
-}
-
-fn barBrowserRect(s: State, u: *ui.Ui) ui.Rect {
-    const bar = addressBar(s);
-    const w = u.measure(browserLabel(), button_text) + 36 + 16;
-    return .{
-        .x = bar.x + bar.w - 8 - w,
-        .y = bar.y + (bar.h - 30) / 2,
-        .w = w,
-        .h = 30,
-    };
-}
-
-/// Where the page is: a pill, On this Mac or On Cloud; its address; Open in browser.
-fn drawAddressBar(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const bar = addressBar(s);
-    try u.rect(bar, t.bg, 0);
-    try u.rect(.{
-        .x = bar.x,
-        .y = bar.y + bar.h - 1,
-        .w = bar.w,
-        .h = 1,
-    }, t.border, 0);
-    const back = backRect(s);
-    const forward = forwardRect(s);
-    const reload = reloadRect(s);
-    for ([_]struct { ui.Rect, []const u8, bool, Target }{
-        .{ back, icons.chevron_left, s.can_back, .back },
-        .{ forward, icons.chevron_right, s.can_forward, .forward },
-        .{ reload, icons.sync, true, .reload },
-    }) |b| {
-        if (b[2] and same(s.hover, b[3])) try u.rect(b[0], t.hover, 8);
-        try u.icon(centred(b[0], 16), b[1], if (b[2]) t.text else t.text3);
-    }
-    const where = if (s.kind == .local) translated("On this Mac") else translated("On Cloud");
-    const pill_style: ui.TextStyle = .{
-        .size = 12,
-        .weight = 500,
-    };
-    // Only the project's own pages say where they are; a page elsewhere has no such place.
-    const pill: ui.Rect = .{
-        .x = reload.x + reload.w + 8,
-        .y = bar.y + (bar.h - 24) / 2,
-        .w = if (s.own_page) u.measure(where, pill_style) + 36 else 0,
-        .h = 24,
-    };
-    if (s.own_page) try drawPill(u, t, pill, where, s.kind == .local, pill_style);
-    const button = barBrowserRect(s, u);
-    const admin = barAdminRect(s, u);
-    const box_x = if (s.own_page) pill.x + pill.w + 8 else pill.x;
-    const box: ui.Rect = .{
-        .x = box_x,
-        .y = bar.y + 7,
-        .w = admin.x - 8 - box_x,
-        .h = bar.h - 14,
-    };
-    try u.box(box, .{
-        .fill = t.hover,
-        .radius = 8,
-    });
-    try u.text(.{
-        .x = box.x + 10,
-        .y = box.y,
-        .w = box.w - 20,
-        .h = box.h,
-    }, s.location, .{
-        .size = 13,
-        .color = t.text2,
-    });
-    try withIconOn(u, t, admin, icons.settings, translated("Admin"), same(s.hover, .{ .side = .admin }), s.page == .admin);
-    try withIcon(u, t, button, icons.external, browserLabel(), same(s.hover, .open_browser));
-}
-
-fn drawPill(u: *ui.Ui, t: *const Theme, pill: ui.Rect, where: []const u8, local: bool, pill_style: ui.TextStyle) !void {
-    try u.rect(pill, t.selected, 12);
-    try u.icon(.{
-        .x = pill.x + 9,
-        .y = pill.y + 5,
-        .w = 14,
-        .h = 14,
-    }, if (local) icons.device_desktop else icons.globe, t.text);
-    try u.text(.{
-        .x = pill.x + 27,
-        .y = pill.y,
-        .w = pill.w - 30,
-        .h = pill.h,
-    }, where, .{
-        .size = pill_style.size,
-        .weight = pill_style.weight,
-        .color = t.text,
-    });
-}
-
-// The sidebar.
-
-fn drawSidebar(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const w = sideW(s);
-    const r: ui.Rect = .{
+    const page: ui.Rect = .{
         .x = 0,
         .y = s.top,
-        .w = w,
+        .w = s.width,
         .h = s.height - s.top,
     };
-    try u.rect(r, t.sidebar, 0);
-    try u.rect(.{
-        .x = w - 1,
-        .y = s.top,
-        .w = 1,
-        .h = r.h,
-    }, t.border, 0);
-
-    const fold = foldRect(s);
-    try sideButton(u, s, t, fold, false, same(s.hover, .fold));
-    try u.icon(centred(fold, 16), if (s.folded) icons.chevron_right else icons.chevron_left, t.text2);
-
-    if (!s.folded) {
-        try u.text(.{
-            .x = side_pad + 2,
-            .y = s.top + 18,
-            .w = fold.x - side_pad - 8,
-            .h = 22,
-        }, s.name, .{
-            .size = 15,
-            .weight = 600,
-            .color = t.text,
-        });
-        try statusLine(u, t, side_pad + 2, s.top + 42, sidebar_width - 2 * side_pad, s);
-    }
-
-    const list_top = if (s.folded) sideCardRect(s, 0).y else s.top + side_head - 4;
-    try u.beginClip(.{
-        .x = 0,
-        .y = list_top,
-        .w = w,
-        .h = s.height - list_top,
-    });
-    try homeRow(u, s, t);
-    // Folded, a line between Project home and the apps.
-    if (s.folded and s.apps.len > 0) {
-        const home_tile = sideCardRect(s, 0);
-        try u.rect(.{
-            .x = home_tile.x + 8,
-            .y = home_tile.y + home_tile.h + folded_gap,
-            .w = home_tile.w - 16,
-            .h = 1,
-        }, t.border, 0);
-    }
-    if (!s.folded and s.apps.len > 0) try u.text(.{
-        .x = side_pad + 2,
-        .y = s.top + side_head + home_row + 8,
-        .w = sidebar_width - 2 * side_pad,
-        .h = 16,
-    }, translated("Apps"), .{
-        .size = 12,
-        .weight = 500,
-        .color = t.text3,
-    });
-    for (1..s.apps.len + 1) |k| try sideCard(u, s, t, k);
+    try u.rect(page, t.bg, 0);
+    try u.beginClip(page);
+    try drawHead(u, s, t);
+    if (s.move) |m| try drawMove(u, s, t, m) else if (s.callout != .none) try drawCallout(u, s, t);
+    try drawApps(u, s, t);
+    try drawDetails(u, s, t);
+    if (s.menu_open) try drawMenu(u, s, t);
     try u.endClip();
-}
-
-/// A sidebar button's ground: chosen, pointed at, or (folded, where only icons show) faint,
-/// so each reads as a button.
-fn sideButton(u: *ui.Ui, s: State, t: *const Theme, r: ui.Rect, on: bool, hovered: bool) !void {
-    if (on) return u.rect(r, t.selected, 8);
-    if (hovered) return u.rect(r, t.hover, 8);
-    if (!s.folded) return;
-    var faint = t.hover;
-    faint.a *= 0.5;
-    try u.rect(r, faint, 8);
-}
-
-/// Project home: the project's own page, a row with a house (an icon alone, folded).
-fn homeRow(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const r = sideCardRect(s, 0);
-    const on = s.page == .overview;
-    try sideButton(u, s, t, r, on, same(s.hover, .{ .side = .overview }));
-    const color = if (on) t.text else t.text2;
-    if (s.folded) return u.icon(centred(r, 16), icons.home, color);
-    try u.icon(.{
-        .x = r.x + 10,
-        .y = r.y + (r.h - 16) / 2,
-        .w = 16,
-        .h = 16,
-    }, icons.home, color);
-    try u.text(.{
-        .x = r.x + 36,
-        .y = r.y,
-        .w = r.w - 46,
-        .h = r.h,
-    }, translated("Project home"), .{
-        .size = 13,
-        .weight = 500,
-        .color = color,
-    });
 }
 
 /// A dot and the state in words.
@@ -1027,55 +747,6 @@ fn statusLine(u: *ui.Ui, t: *const Theme, x: f32, y: f32, w: f32, s: State) !voi
     }, s.status, .{
         .size = 13,
         .color = t.text2,
-    });
-}
-
-fn sideCard(u: *ui.Ui, s: State, t: *const Theme, k: usize) !void {
-    std.debug.assert(k > 0);
-    const r = sideCardRect(s, k);
-    const page = sidePage(k);
-    const on = samePage(s.page, page);
-    const hovered = same(s.hover, .{ .side = page });
-    if (s.folded) {
-        try picture(u, t, r, thumbOf(s, k - 1), 8, false);
-        if (on or hovered) try u.box(r, .{
-            .border = if (on) t.text2 else t.input,
-            .radius = 8,
-        });
-        return;
-    }
-    try u.box(r, .{
-        .fill = t.bg,
-        .border = if (on) t.text2 else if (hovered) t.input else t.border,
-        .radius = 10,
-    });
-    const thumb: ui.Rect = .{
-        .x = r.x + 5,
-        .y = r.y + 5,
-        .w = r.w - 10,
-        .h = r.h - side_label - 5,
-    };
-    try picture(u, t, thumb, thumbOf(s, k - 1), 6, false);
-    const label = s.apps[k - 1].label;
-    try u.text(.{
-        .x = r.x + 12,
-        .y = r.y + r.h - side_label,
-        .w = r.w - 24,
-        .h = side_label,
-    }, label, .{
-        .size = 13,
-        .weight = if (on) 600 else 500,
-        .color = if (on or hovered) t.text else t.text2,
-    });
-    try u.text(.{
-        .x = r.x + 12,
-        .y = r.y + r.h - side_label,
-        .w = r.w - 24,
-        .h = side_label,
-    }, s.apps[k - 1].mount, .{
-        .size = 12,
-        .color = t.text3,
-        .@"align" = .right,
     });
 }
 
@@ -1104,28 +775,11 @@ fn picture(u: *ui.Ui, t: *const Theme, r: ui.Rect, key: ?[]const u8, radius: f32
     if (key == null) try u.icon(centred(r, 22), icons.globe, t.text3);
 }
 
-// Overview.
-
-fn drawOverview(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const page: ui.Rect = .{
-        .x = sideW(s),
-        .y = s.top,
-        .w = s.width - sideW(s),
-        .h = s.height - s.top,
-    };
-    try u.rect(page, t.bg, 0);
-    try u.beginClip(page);
-    try drawHead(u, s, t);
-    if (s.callout != .none) try drawCallout(u, s, t);
-    try drawApps(u, s, t);
-    try drawDetails(u, s, t);
-    if (s.menu_open) try drawMenu(u, s, t);
-    try u.endClip();
-}
+// The dashboard.
 
 fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
     const x = contentX(s);
-    const site = if (s.kind == .cloud) cloneRect(s, u) else browserRect(s, u);
+    const site = if (cloneShown(s)) cloneRect(s, u) else siteRect(s, u);
     try u.text(.{
         .x = x,
         .y = headTop(s),
@@ -1163,8 +817,10 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
         .h = 1,
     }, t.text2, 0);
 
-    if (s.kind == .cloud) try secondary(u, t, site, cloneLabel(s), same(s.hover, .clone));
-    try withIcon(u, t, browserRect(s, u), icons.external, browserLabel(), same(s.hover, .open_browser));
+    if (cloneShown(s)) {
+        const first = same(s.hover, .clone) or same(s.hover, .work);
+        try secondary(u, t, site, cloneLabel(s), first);
+    }
     try secondary(u, t, siteRect(s, u), siteLabel(s), same(s.hover, .site));
     const admin = adminRect(s, u);
     var fill = t.primary;
@@ -1220,23 +876,16 @@ fn calloutButton(s: State, u: *ui.Ui) ui.Rect {
     };
 }
 
-fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const r = calloutRect(s);
+/// The callout's ground and its icon in a box at `icon_y`; answers where its words start.
+fn calloutBox(u: *ui.Ui, t: *const Theme, r: ui.Rect, icon_y: f32, glyph: []const u8, bad: bool) !f32 {
     try u.box(r, .{
         .fill = t.sidebar,
         .border = t.border,
         .radius = 10,
     });
-    const glyph = switch (s.callout) {
-        .unsent => icons.upload,
-        .waiting => icons.branch,
-        .local_only => icons.alert_triangle,
-        .update_out => icons.sync,
-        .failed, .none => icons.alert_triangle,
-    };
     const icon_box: ui.Rect = .{
         .x = r.x + 16,
-        .y = r.y + (r.h - 32) / 2,
+        .y = icon_y,
         .w = 32,
         .h = 32,
     };
@@ -1245,14 +894,29 @@ fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
         .border = t.border,
         .radius = 8,
     });
-    try u.icon(centred(icon_box, 16), glyph, if (s.callout == .failed) t.danger else t.text);
+    try u.icon(centred(icon_box, 16), glyph, if (bad) t.danger else t.text);
+    return icon_box.x + icon_box.w + 14;
+}
+
+fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
+    const r = calloutRect(s);
+    const glyph = switch (s.callout) {
+        .unsent => icons.upload,
+        .waiting => icons.branch,
+        .local_only => icons.alert_triangle,
+        .update_out => icons.sync,
+        .failed, .none => icons.alert_triangle,
+    };
+    const text_x = try calloutBox(u, t, r, r.y + (r.h - 32) / 2, glyph, s.callout == .failed);
     const title = switch (s.callout) {
         .unsent => translated("Changes not on Cloud"),
         .waiting => translated("Waiting for review"),
         .local_only, .update_out => s.callout_title,
-        .failed, .none => if (s.failed_why.len > 0) s.failed_why else translated("Can\u{2019}t reach Cloud"),
+        .failed, .none => if (s.failed_why.len > 0) s.failed_why else if (s.kind == .server)
+            translated("Can\u{2019}t reach the site")
+        else
+            translated("Can\u{2019}t reach Cloud"),
     };
-    const text_x = icon_box.x + icon_box.w + 14;
     const text_w = (if (s.callout == .failed) r.x + r.w else calloutButton(s, u).x) - text_x - 16;
     try u.text(.{
         .x = text_x,
@@ -1266,6 +930,154 @@ fn drawCallout(u: *ui.Ui, s: State, t: *const Theme) !void {
     });
     if (s.callout == .failed) return;
     try secondary(u, t, calloutButton(s, u), calloutLabel(s.callout), same(s.hover, .callout));
+}
+
+/// A move in the callout's place. Going on: the step in words, its bytes and the time, a bar,
+/// and every step in a row (those done ticked). Done: Open admin and View site. Stopped: the
+/// command's own last words and Try again.
+fn drawMove(u: *ui.Ui, s: State, t: *const Theme, m: moving.State) !void {
+    const r = calloutRect(s);
+    var time_buf: [32]u8 = undefined;
+    var bytes_buf: [160]u8 = undefined;
+    if (!m.running()) {
+        const done = m.phase == .ready;
+        const glyph = if (done) icons.check else icons.alert_triangle;
+        const text_x = try calloutBox(u, t, r, r.y + (r.h - 32) / 2, glyph, !done);
+        const buttons_x = if (done) doneSiteRect(s, u).x else retryRect(s, u).x;
+        const title = if (done)
+            moving.words(m.direction, .ready)
+        else if (m.problem.len > 0) m.problem else moving.words(m.direction, .failed);
+        try u.text(.{
+            .x = text_x,
+            .y = r.y + (r.h - 20) / 2,
+            .w = buttons_x - text_x - 16,
+            .h = 20,
+        }, title, .{
+            .size = 13,
+            .weight = 600,
+            .color = t.text,
+        });
+        if (!done) return secondary(u, t, retryRect(s, u), translated("Try again"), same(s.hover, .retry));
+        try secondary(u, t, doneSiteRect(s, u), siteLabel(s), same(s.hover, .site));
+        const admin = doneAdminRect(s, u);
+        var fill = t.primary;
+        if (same(s.hover, .admin)) fill.a = 0.86;
+        try u.rect(admin, fill, 8);
+        return u.text(admin, translated("Open admin"), .{
+            .size = button_text.size,
+            .weight = button_text.weight,
+            .color = t.on_primary,
+            .@"align" = .center,
+        });
+    }
+    const text_x = try calloutBox(u, t, r, r.y + 16, if (m.direction == .up) icons.upload else icons.arrow_down, false);
+    const right = r.x + r.w - 16;
+    const seconds = m.elapsed_ms / 1000;
+    const time = std.fmt.bufPrint(&time_buf, "{d}:{d:0>2}", .{ seconds / 60, seconds % 60 }) catch "";
+    try u.text(.{
+        .x = text_x,
+        .y = r.y + 16,
+        .w = right - text_x,
+        .h = 20,
+    }, time, .{
+        .size = 13,
+        .color = t.text2,
+        .@"align" = .right,
+    });
+    try u.text(.{
+        .x = text_x,
+        .y = r.y + 16,
+        .w = right - text_x - 60,
+        .h = 20,
+    }, moving.words(m.direction, m.phase), .{
+        .size = 13,
+        .weight = 600,
+        .color = t.text,
+    });
+    try u.text(.{
+        .x = text_x,
+        .y = r.y + 36,
+        .w = right - text_x,
+        .h = 18,
+    }, bytesWords(&bytes_buf, m), .{
+        .size = 12,
+        .color = t.text2,
+    });
+    // The bar: how much of the step is done, when the command counts it.
+    const track: ui.Rect = .{
+        .x = text_x,
+        .y = r.y + 64,
+        .w = right - text_x,
+        .h = 6,
+    };
+    try u.rect(track, t.hover, 3);
+    if (m.total_bytes > 0) {
+        const part = @min(1, @as(f32, @floatFromInt(m.done_bytes)) / @as(f32, @floatFromInt(m.total_bytes)));
+        if (part > 0) try u.rect(.{
+            .x = track.x,
+            .y = track.y,
+            .w = @max(track.h, track.w * part),
+            .h = track.h,
+        }, t.text, 3);
+    }
+    var list: [5]moving.Phase = undefined;
+    const steps = moving.steps(m.direction, m.update_first, &list);
+    const now = std.mem.indexOfScalar(moving.Phase, steps, m.phase) orelse 0;
+    var x = text_x;
+    try u.beginClip(r);
+    for (steps, 0..) |step, k| {
+        const label = moving.words(m.direction, step);
+        const style: ui.TextStyle = .{
+            .size = 12,
+            .weight = if (k == now) 600 else 400,
+        };
+        const color = if (k < now) t.text2 else if (k == now) t.text else t.text3;
+        const line_y = r.y + 84;
+        if (k < now) {
+            try u.icon(.{
+                .x = x,
+                .y = line_y + 3,
+                .w = 12,
+                .h = 12,
+            }, icons.check, t.running);
+        } else {
+            try u.rect(.{
+                .x = x + 3,
+                .y = line_y + 6,
+                .w = 6,
+                .h = 6,
+            }, color, 3);
+        }
+        const w = u.measure(label, style);
+        try u.text(.{
+            .x = x + 18,
+            .y = line_y,
+            .w = w + 4,
+            .h = 18,
+        }, label, .{
+            .size = style.size,
+            .weight = style.weight,
+            .color = color,
+        });
+        x += 18 + w + 20;
+    }
+    try u.endClip();
+}
+
+/// The step's bytes as people read them, in `buf`: "12.5 of 40.1 MB", or a share while it is
+/// packed on its server (counted in ten-thousandths); nothing when the step counts none.
+fn bytesWords(buf: *[160]u8, m: moving.State) []const u8 {
+    if (m.total_bytes == 0) return "";
+    if (m.direction == .down and m.phase == .packing) {
+        return std.fmt.bufPrint(buf, "{d}%", .{m.done_bytes * 100 / m.total_bytes}) catch "";
+    }
+    const mb = 1024.0 * 1024.0;
+    var done: [32]u8 = undefined;
+    var total: [32]u8 = undefined;
+    return i18n.fill(buf, translated("{done} of {total} MB"), .{
+        .done = std.fmt.bufPrint(&done, "{d:.1}", .{@as(f64, @floatFromInt(m.done_bytes)) / mb}) catch "",
+        .total = std.fmt.bufPrint(&total, "{d:.1}", .{@as(f64, @floatFromInt(m.total_bytes)) / mb}) catch "",
+    });
 }
 
 /// A section's title with its count, and the line above it.
@@ -1309,25 +1121,14 @@ fn sectionHead(u: *ui.Ui, s: State, t: *const Theme, y: f32, title: []const u8, 
 }
 
 fn drawApps(u: *ui.Ui, s: State, t: *const Theme) !void {
-    // A remote project's count shows once its apps are known; none known says nothing.
-    const known = s.folder.len > 0 or s.apps.len > 0;
+    // The count shows once the apps are known; none read says nothing of how many.
+    const known = !s.apps_unread;
     try sectionHead(u, s, t, appsTop(s), translated("Apps"), if (known and !s.apps_loading) s.apps.len else null);
     if (s.apps_loading) {
         for (0..loading_cards) |k| try loadingCard(u, s, t, k);
         return;
     }
-    if (s.apps.len == 0) {
-        if (s.folder.len > 0) try u.text(.{
-            .x = contentX(s),
-            .y = appsTop(s) + 56,
-            .w = contentWidth(s),
-            .h = 20,
-        }, translated("No apps yet."), .{
-            .size = 13,
-            .color = t.text2,
-        });
-        return;
-    }
+    if (s.apps.len == 0) return empty.draw(u, t, emptyAppsRect(s, u), emptyApps(s));
     for (s.apps, 0..) |app, k| try appCard(u, s, t, app, k);
 }
 
@@ -1451,12 +1252,12 @@ fn appCard(u: *ui.Ui, s: State, t: *const Theme, app: App, k: usize) !void {
 }
 
 fn drawDetails(u: *ui.Ui, s: State, t: *const Theme) !void {
-    try sectionHead(u, s, t, detailsTop(s), translated("Project details"), null);
+    try sectionHead(u, s, t, detailsTop(s, u), translated("Project details"), null);
     var list: [5]Detail = undefined;
     const shown = details(s, &list);
     const buttons_room = @max(240, u.measure(copyLabel(), button_text) + u.measure(translated("Show in Finder"), button_text) + 48);
     for (shown, 0..) |d, k| {
-        const r = detailRow(s, k);
+        const r = detailRow(s, u, k);
         try u.rect(.{
             .x = r.x,
             .y = r.y,
@@ -1503,7 +1304,7 @@ fn drawDetails(u: *ui.Ui, s: State, t: *const Theme) !void {
 /// Advanced, folded by default: the version of Publr the project runs, or the build chosen
 /// instead, and how to change it.
 fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
-    const a = advancedRect(s);
+    const a = advancedRect(s, u);
     if (same(s.hover, .advanced)) try u.rect(a, t.hover, 8);
     try u.icon(.{
         .x = a.x + 8,
@@ -1527,7 +1328,7 @@ fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
     const w = contentWidth(s);
     const line: ui.Rect = .{
         .x = x,
-        .y = advancedTop(s),
+        .y = advancedTop(s, u),
         .w = w,
         .h = 20,
     };
@@ -1538,7 +1339,7 @@ fn drawAdvanced(u: *ui.Ui, s: State, t: *const Theme) !void {
             .size = 13,
             .color = t.text,
         });
-        const b = buildRect(s);
+        const b = buildRect(s, u);
         try u.box(b, .{
             .fill = t.hover,
             .radius = 8,

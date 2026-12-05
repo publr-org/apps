@@ -3,7 +3,7 @@
 //! Cloud moved past is brought up to date (`publr pull`, its server stopped first: only what
 //! changed comes down). A folder not yet signed in to its project is signed in through
 //! Cloud's sign-on (`publr login --sign-on`), nothing to approve. Sending work up is the
-//! person's: `send` runs `publr push`, a branch someone reviews on Cloud.
+//! person's: `send` runs `publr push`, a branch someone reviews on its site.
 //!
 //! Every decision is made on the main thread; a job only runs one command and hands back.
 
@@ -19,8 +19,11 @@ pub const State = enum {
     /// Work of the folder's own not on Cloud yet.
     unsent,
     sending,
-    /// Sent, waiting for someone to review it on Cloud.
+    /// Sent, waiting for someone to review it on its site.
     waiting,
+    /// The site's changes pulled into its own work, some changed on both sides: settled on
+    /// the folder's own admin before it sends or takes anything more.
+    settling,
     signing_in,
     failed,
 
@@ -33,8 +36,20 @@ pub const State = enum {
             .unsent => translated("Changes not on Cloud yet"),
             .sending => translated("Sending to Cloud\u{2026}"),
             .waiting => translated("Sent for review"),
+            .settling => translated("Changes to settle"),
             .signing_in => translated("Signing in\u{2026}"),
             .failed => translated("Couldn\u{2019}t reach Cloud"),
+        };
+    }
+
+    /// What a self-hosted site's copy says: the site, not Cloud, is where its work goes.
+    pub fn siteText(s: State) []const u8 {
+        return switch (s) {
+            .updating => translated("Updating from the site\u{2026}"),
+            .unsent => translated("Changes not on the site yet"),
+            .sending => translated("Sending to the site\u{2026}"),
+            .failed => translated("Couldn\u{2019}t reach the site"),
+            else => s.text(),
         };
     }
 };
@@ -76,9 +91,12 @@ fn unreachable_(reason: []const u8) bool {
 }
 
 /// What a failed folder's card says: Cloud not answering, or the reason's first part
-/// (`couldn't download Publr 0.7.0: NotFound` → `Couldn't download Publr 0.7.0`).
-pub fn failedLabel(reason: []const u8, buf: []u8) []const u8 {
-    if (reason.len == 0 or unreachable_(reason)) return State.failed.text();
+/// (`couldn't download Publr 0.7.0: NotFound` → `Couldn't download Publr 0.7.0`); a
+/// self-hosted site's copy names the site instead of Cloud.
+pub fn failedLabel(reason: []const u8, buf: []u8, self_hosted: bool) []const u8 {
+    if (reason.len == 0 or unreachable_(reason)) {
+        return if (self_hosted) State.failed.siteText() else State.failed.text();
+    }
     const short = reason[0 .. std.mem.indexOf(u8, reason, ": ") orelse reason.len];
     const n = @min(short.len, buf.len);
     @memcpy(buf[0..n], short[0..n]);
@@ -91,9 +109,10 @@ test "a failed command's reason and its card's label" {
     const fetch = "publr: fetching Publr 0.7.0\u{2026}\n" ++
         "publr: couldn't download Publr 0.7.0: NotFound (https://github.com/x)\n\npublr: FetchFailed\n";
     try std.testing.expectEqualStrings("couldn't download Publr 0.7.0: NotFound", reasonOf(fetch));
-    try std.testing.expectEqualStrings("Couldn't download Publr 0.7.0", failedLabel(reasonOf(fetch), &buf));
-    try std.testing.expectEqualStrings("Couldn\u{2019}t reach Cloud", failedLabel(reasonOf("publr: ConnectionRefused\n"), &buf));
-    try std.testing.expectEqualStrings("Couldn\u{2019}t reach Cloud", failedLabel("", &buf));
+    try std.testing.expectEqualStrings("Couldn't download Publr 0.7.0", failedLabel(reasonOf(fetch), &buf, false));
+    try std.testing.expectEqualStrings("Couldn\u{2019}t reach Cloud", failedLabel(reasonOf("publr: ConnectionRefused\n"), &buf, false));
+    try std.testing.expectEqualStrings("Couldn\u{2019}t reach Cloud", failedLabel("", &buf, false));
+    try std.testing.expectEqualStrings("Couldn\u{2019}t reach the site", failedLabel("", &buf, true));
 }
 
 const Entry = struct {
@@ -102,7 +121,7 @@ const Entry = struct {
     checked_ms: i64 = 0,
     /// Signed in once already this run: a second refusal is not tried again.
     signed_in: bool = false,
-    /// While waiting: where its branch is reviewed on Cloud.
+    /// While waiting: where its branch is reviewed on its site.
     review: []u8 = &.{},
     /// Once failed: why, as the command said it (`reasonOf`).
     why: []u8 = &.{},
@@ -219,8 +238,9 @@ const Shared = struct {
     env: *const std.process.Environ.Map = undefined,
     /// The `publr` command Desktop carries.
     publr: []const u8 = "",
-    /// Asks Cloud for a sign-on token for a project's slug; answers through `signedOn`.
-    sign_on: *const fn (slug: []const u8) void = undefined,
+    /// Asks for a sign-on token for the site at an address (Cloud's, for its projects);
+    /// answers through `signedOn`, or `cannotSignIn` when there is none to be had.
+    sign_on: *const fn (site: []const u8) void = undefined,
     /// Something a card shows changed.
     changed: *const fn () void = undefined,
     /// Whether the site's server runs (a pull stops it first).
@@ -238,7 +258,7 @@ pub fn init(options: struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
     publr: []const u8,
-    sign_on: *const fn (slug: []const u8) void,
+    sign_on: *const fn (site: []const u8) void,
     changed: *const fn () void,
     running: *const fn (name: []const u8) bool,
 }) void {
@@ -251,10 +271,10 @@ pub fn init(options: struct {
     shared.running = options.running;
 }
 
-/// Where the folder's sent work is reviewed on Cloud; null when nothing waits.
+/// Where the folder's sent work is reviewed on its site; null when nothing waits.
 pub fn reviewOf(name: []const u8) ?[]const u8 {
     const e = shared.entries.get(name) orelse return null;
-    if (e.state != .waiting or e.review.len == 0) return null;
+    if ((e.state != .waiting and e.state != .settling) or e.review.len == 0) return null;
     return e.review;
 }
 
@@ -296,10 +316,11 @@ pub fn whyOf(name: []const u8) []const u8 {
     return if (e.state == .failed) e.why else "";
 }
 
-/// What the folder's card says: its state, or for a failure a short reason.
-pub fn labelOf(name: []const u8, state: State, buf: []u8) []const u8 {
-    if (state != .failed) return state.text();
-    return failedLabel(whyOf(name), buf);
+/// What the folder's card says: its state, or for a failure a short reason. A self-hosted
+/// site's copy names the site where a Cloud project's names Cloud.
+pub fn labelOf(name: []const u8, state: State, buf: []u8, self_hosted: bool) []const u8 {
+    if (state != .failed) return if (self_hosted) state.siteText() else state.text();
+    return failedLabel(whyOf(name), buf, self_hosted);
 }
 
 /// Asks where the folder `name` (at `dir`, linked to `site`) is, unless it was asked lately
@@ -319,6 +340,21 @@ pub fn send(name: []const u8) void {
     if (e.busy) return;
     e.state = .sending;
     start(name, .push, false, "");
+    shared.changed();
+}
+
+/// No sign-in to be had for the site at `site` (a self-hosted site, or Cloud signed out): its
+/// folders waiting on one fail.
+pub fn cannotSignIn(site: []const u8) void {
+    std.debug.assert(site.len > 0);
+    var it = shared.sites.iterator();
+    while (it.next()) |kv| {
+        if (!std.ascii.eqlIgnoreCase(hostOf(kv.value_ptr.*), hostOf(site))) continue;
+        const e = shared.entries.getPtr(kv.key_ptr.*) orelse continue;
+        if (e.state != .signing_in) continue;
+        e.state = .failed;
+        e.busy = false;
+    }
     shared.changed();
 }
 
@@ -379,6 +415,9 @@ const Where = struct {
     media: bool = true,
     media_bytes: u64 = 0,
     review: []const u8 = "",
+    /// Pulled changes wait to be settled on the folder's admin, at `settle`.
+    settling: bool = false,
+    settle: []const u8 = "",
 };
 
 /// After a failure, Home drawn again once `recheck_ms` passed, which asks again: a failure
@@ -419,9 +458,9 @@ fn finished(job: *Job) void {
                 e.state = .failed;
                 return;
             };
-            e.state = if (where.unsent) .unsent else if (where.waiting) .waiting else .up_to_date;
+            e.state = if (where.settling) .settling else if (where.unsent) .unsent else if (where.waiting) .waiting else .up_to_date;
             if (e.review.len > 0) shared.gpa.free(e.review);
-            e.review = shared.gpa.dupe(u8, where.review) catch &.{};
+            e.review = shared.gpa.dupe(u8, if (where.settling) where.settle else where.review) catch &.{};
             e.media = where.media;
             e.media_bytes = where.media_bytes;
             // A folder with nothing of its own (or all of it merged), or whose work the review
@@ -433,7 +472,9 @@ fn finished(job: *Job) void {
         },
         .pull => {
             if (job.exit == own_work_code) {
+                // Its own work, or pulled changes waiting to be settled: the check tells.
                 e.state = .unsent;
+                start(job.name, .check, false, "");
                 return;
             }
             e.state = if (job.exit == 0) .up_to_date else .failed;
@@ -468,7 +509,7 @@ fn signIn(name: []const u8, e: *Entry) void {
     e.signed_in = true;
     e.state = .signing_in;
     e.busy = true;
-    shared.sign_on(slugOf(shared.sites.get(name) orelse return));
+    shared.sign_on(shared.sites.get(name) orelse return);
 }
 
 /// A project's slug from its address: the first name of its host.
@@ -476,4 +517,10 @@ pub fn slugOf(address: []const u8) []const u8 {
     const h = if (std.mem.indexOf(u8, address, "://")) |i| address[i + 3 ..] else address;
     const end = std.mem.indexOfAny(u8, h, ".:/") orelse h.len;
     return h[0..end];
+}
+
+/// `shop.example.com` (with its port) from `https://shop.example.com/`.
+fn hostOf(address: []const u8) []const u8 {
+    const h = if (std.mem.indexOf(u8, address, "://")) |i| address[i + 3 ..] else address;
+    return h[0 .. std.mem.indexOfScalar(u8, h, '/') orelse h.len];
 }

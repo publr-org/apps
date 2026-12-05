@@ -13,6 +13,7 @@ const ai_tools = @import("ai_tools.zig");
 const terminals_module = @import("terminals.zig");
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
+const empty = @import("empty.zig");
 
 const header_height: f32 = 48;
 const head_height: f32 = 100;
@@ -123,13 +124,36 @@ fn otherRow(s: State, i: usize) ui.Rect {
     return row(s, othersLabel(s) + 18, i);
 }
 
+/// No other folders: the empty state in the list's place, holding Add folder.
+fn noFolders(s: State) empty.State {
+    return .{
+        .title = translated("No other folders"),
+        .description = translated("Projects in a folder added here show up on Home too."),
+        .action = addLabel(),
+        .primary = false,
+        .compact = true,
+        .hovered = same(s.hover, .add_folder),
+    };
+}
+
+fn noFoldersRect(s: State, u: *ui.Ui) ui.Rect {
+    const c = column(s);
+    return .{
+        .x = c.x,
+        .y = otherRow(s, 0).y,
+        .w = c.w,
+        .h = empty.height(u, noFolders(s), c.w),
+    };
+}
+
 fn addRect(s: State, u: *ui.Ui) ui.Rect {
-    const rows: f32 = @floatFromInt(@max(s.folders.len, 1));
+    if (s.folders.len == 0) return empty.actionRect(u, noFoldersRect(s, u), noFolders(s)).?;
+    const rows: f32 = @floatFromInt(s.folders.len);
     return buttonAt(u, column(s).x, otherRow(s, 0).y + rows * row_height + 8, addLabel());
 }
 
 fn newSitesTitle(s: State, u: *ui.Ui) f32 {
-    const add = addRect(s, u);
+    const add = if (s.folders.len == 0) noFoldersRect(s, u) else addRect(s, u);
     return add.y + add.h + section_gap;
 }
 
@@ -399,17 +423,12 @@ fn drawPage(u: *ui.Ui, s: State, t: *const Theme) !void {
     try pathRow(u, t, defaultRow(s), s.folder, changeLabel());
     try button(u, t, changeRect(s, u), changeLabel(), same(s.hover, .change_folder), true);
     try smallLabel(u, t, c, othersLabel(s), translated("Other locations"));
-    if (s.folders.len == 0) {
-        try u.text(otherRow(s, 0), translated("No other folders."), .{
-            .size = 13,
-            .color = t.text3,
-        });
-    }
+    if (s.folders.len == 0) try empty.draw(u, t, noFoldersRect(s, u), noFolders(s));
     for (s.folders, 0..) |f, i| {
         try pathRow(u, t, otherRow(s, i), f, removeLabel());
         try button(u, t, removeRect(s, u, i), removeLabel(), same(s.hover, .{ .remove_folder = i }), true);
     }
-    try button(u, t, addRect(s, u), addLabel(), same(s.hover, .add_folder), true);
+    if (s.folders.len > 0) try button(u, t, addRect(s, u), addLabel(), same(s.hover, .add_folder), true);
 
     // New sites.
     try sectionTitle(u, t, c, newSitesTitle(s, u), translated("Default account email"));

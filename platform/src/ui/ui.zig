@@ -50,6 +50,8 @@ pub const Box = struct {
     /// A border drawn inside the box.
     border: ?Color = null,
     border_width: f32 = 1,
+    /// A dashed border: dashes and the gaps between them this many points long (0: solid).
+    dash: f32 = 0,
     radius: f32 = 0,
     shadow: ?Shadow = null,
 };
@@ -233,6 +235,7 @@ pub const Ui = struct {
                 .weight = look.border_width,
                 .@"align" = .inside,
             };
+            if (look.dash > 0) n.stroke.dashes = try self.frame.allocator().dupe(f32, &.{ look.dash, look.dash });
         }
         n.radius = .{ look.radius, look.radius, look.radius, look.radius };
         if (look.shadow) |sh| {

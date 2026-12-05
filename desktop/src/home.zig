@@ -15,6 +15,7 @@ const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 const translated_count = i18n.translated_count;
 const centred = @import("bar.zig").centred;
+const empty = @import("empty.zig");
 
 pub const sidebar_width: f32 = 240;
 const header_height: f32 = 48;
@@ -42,6 +43,8 @@ pub const Kind = enum {
     cloud,
     /// On Cloud, its working copy on this Mac.
     both,
+    /// A self-hosted site on its owner's server, opened by address (`servers.zig`).
+    server,
 };
 
 /// A pill on a card: a development build of Publr made it, or its update failed.
@@ -77,6 +80,8 @@ pub const View = union(enum) {
     folder: usize,
     /// Sites a development build of Publr made, listed when there are some.
     dev,
+    /// Self-hosted sites, on their owners' servers.
+    servers,
     /// Not a filter: the Settings page beside the sidebar (`settings.zig` draws it).
     settings,
 };
@@ -125,12 +130,15 @@ pub const Target = union(enum) {
     space: usize,
     folder: usize,
     dev,
+    servers,
     settings,
     show_grid,
     show_list,
     /// Every site on this Mac and every Cloud project read again.
     refresh,
     new_site,
+    /// The button of the empty state, when a view has nothing in it: what `emptyAction` says.
+    empty_action,
     item: usize,
     item_menu: usize,
     menu_item: usize,
@@ -151,6 +159,8 @@ pub const State = struct {
     cloud_count: usize,
     /// Sites a development build made; their row shows only when there are some.
     dev_count: usize = 0,
+    /// Sites on servers this computer opens.
+    servers_count: usize = 0,
     spaces: []const Space,
     /// The folders sites on this Mac are in, as people read them (`~/Publr`), with their
     /// counts.
@@ -410,9 +420,14 @@ fn spaceRect(s: State, i: usize) ui.Rect {
     return r;
 }
 
+/// Self hosted, under Shared on Cloud and its spaces.
+fn serversRect(s: State) ui.Rect {
+    return navRect(s, 4 + foldersListed(s) + spacesListed(s));
+}
+
 /// Dev builds, last, when there are some.
 fn devRect(s: State) ui.Rect {
-    return navRect(s, 4 + foldersListed(s) + spacesListed(s));
+    return navRect(s, 5 + foldersListed(s) + spacesListed(s));
 }
 
 /// Spaces are filters of their own only when there are several.
@@ -425,12 +440,13 @@ const button_text: ui.TextStyle = .{
     .weight = 500,
 };
 
-fn newLabel() []const u8 {
-    return translated("New project");
+/// New project; on the servers' view, Add site (a site on a server is added, never made).
+fn newLabel(s: State) []const u8 {
+    return if (s.view == .servers) translated("Add site") else translated("New project");
 }
 
 fn newSiteRect(s: State, u: *ui.Ui) ui.Rect {
-    const w = u.measure(newLabel(), button_text) + 28 + 22;
+    const w = u.measure(newLabel(s), button_text) + 28 + 22;
     return .{
         .x = s.width - pad - w,
         .y = s.top + header_height + 30,
@@ -486,6 +502,94 @@ fn menuItemRect(s: State, k: usize) ui.Rect {
     };
 }
 
+// The empty state: what a view with no projects says, and its button.
+
+/// What the empty state's button does.
+pub const EmptyAction = enum {
+    none,
+    new_project,
+    add_site,
+    sign_in,
+};
+
+pub fn emptyAction(s: State) EmptyAction {
+    return switch (s.view) {
+        .all, .local, .space => .new_project,
+        .servers => .add_site,
+        .cloud => if (s.account == .signed_out) .sign_in else .none,
+        .recents, .folder, .dev, .settings => .none,
+    };
+}
+
+fn emptyState(s: State) empty.State {
+    const action: ?[]const u8 = switch (emptyAction(s)) {
+        .none => null,
+        .new_project => translated("New project"),
+        .add_site => translated("Add site"),
+        .sign_in => translated("Sign in to Publr Cloud"),
+    };
+    var o: empty.State = switch (s.view) {
+        .recents => .{
+            .icon = icons.clock_rewind,
+            .title = translated("Nothing opened yet"),
+            .description = translated("Projects you open show up here."),
+        },
+        .all => .{
+            .icon = icons.layout_grid,
+            .title = translated("No projects yet"),
+            .description = translated("New project makes your first one, on this Mac or on Cloud."),
+        },
+        .local => .{
+            .icon = icons.device_desktop,
+            .title = translated("No projects on this Mac"),
+            .description = translated("New project makes one in your projects folder."),
+        },
+        .folder => .{
+            .icon = icons.folder,
+            .title = translated("No projects in this folder"),
+            .description = translated("Projects made or cloned into it show up here."),
+        },
+        .cloud => switch (s.account) {
+            .signed_in => .{
+                .icon = icons.globe,
+                .title = translated("Nothing shared on Cloud yet"),
+                .description = translated("Share on Cloud, in a project\u{2019}s menu, puts one there."),
+            },
+            .signed_out => .{
+                .icon = icons.globe,
+                .title = translated("Not signed in"),
+                .description = translated("Sign in to see the projects shared on Publr Cloud."),
+            },
+            .signing_in => .{
+                .icon = icons.globe,
+                .title = translated("Signing in"),
+                .description = translated("Finish in your browser, and the projects shared on Cloud show up here."),
+            },
+        },
+        .space => .{
+            .icon = icons.folder,
+            .title = translated("No projects in this space"),
+            .description = translated("Projects made or shared into this space show up here."),
+        },
+        .servers => .{
+            .icon = icons.stack,
+            .title = translated("No self-hosted sites yet"),
+            .description = translated("Add site opens a Publr you run on your own server, by its address."),
+        },
+        .dev => .{
+            .icon = icons.code,
+            .title = translated("No dev builds"),
+            .description = translated("Sites a development build of Publr made show up here."),
+        },
+        .settings => .{
+            .title = "",
+        },
+    };
+    o.action = action;
+    o.hovered = same(s.hover, .empty_action);
+    return o;
+}
+
 // Hit testing.
 
 pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
@@ -513,6 +617,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
                 if (spaceRect(s, i).contains(x, y)) return .{ .space = i };
             }
         }
+        if (serversRect(s).contains(x, y)) return .servers;
         if (s.dev_count > 0 and devRect(s).contains(x, y)) return .dev;
         return .none;
     }
@@ -529,6 +634,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
         return .none;
     }
     if (!contentRect(s).contains(x, y)) return .none;
+    if (s.items.len == 0 and empty.hit(u, contentRect(s), emptyState(s), x, y)) return .empty_action;
     for (0..s.items.len) |i| {
         if (!itemRect(s, i).contains(x, y)) continue;
         if (itemMenuRect(s, i).contains(x, y)) return .{ .item_menu = i };
@@ -550,11 +656,13 @@ pub fn targetRect(s: State, u: *ui.Ui, t: Target) ?ui.Rect {
         .folder => |i| folderRect(s, i),
         .cloud => sharedRect(s),
         .dev => devRect(s),
+        .servers => serversRect(s),
         .space => |i| spaceRect(s, i),
         .show_grid => layoutRect(s, .grid),
         .show_list => layoutRect(s, .list),
         .refresh => refreshRect(s),
         .new_site => newSiteRect(s, u),
+        .empty_action => empty.actionRect(u, contentRect(s), emptyState(s)),
         // Clipped to the content: the item may be half scrolled out.
         .item, .item_menu => |i| clipTo(itemRect(s, i), contentRect(s)),
     };
@@ -658,6 +766,8 @@ fn drawSidebar(u: *ui.Ui, s: State, t: *const Theme) !void {
         };
         try navItem(u, t, spaceRect(s, i), icons.folder, sp.name, std.fmt.bufPrint(&cb, "{d}", .{sp.count}) catch null, selected, same(s.hover, .{ .space = i }));
     };
+    var sb: [16]u8 = undefined;
+    try navItem(u, t, serversRect(s), icons.stack, translated("Self hosted"), if (s.servers_count > 0) std.fmt.bufPrint(&sb, "{d}", .{s.servers_count}) catch null else null, s.view == .servers, same(s.hover, .servers));
     if (s.dev_count > 0) {
         var db: [16]u8 = undefined;
         try navItem(u, t, devRect(s), icons.code, translated("Dev builds"), std.fmt.bufPrint(&db, "{d}", .{s.dev_count}) catch null, s.view == .dev, same(s.hover, .dev));
@@ -881,7 +991,7 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
         .y = n.y,
         .w = n.w - 36 - 14,
         .h = n.h,
-    }, newLabel(), .{
+    }, newLabel(s), .{
         .size = button_text.size,
         .weight = button_text.weight,
         .color = t.on_primary,
@@ -890,28 +1000,7 @@ fn drawHead(u: *ui.Ui, s: State, t: *const Theme) !void {
 
 fn drawContent(u: *ui.Ui, s: State, t: *const Theme) !void {
     const c = contentRect(s);
-    if (s.items.len == 0) {
-        const empty = switch (s.view) {
-            .recents => translated("Projects you open show up here."),
-            .all => translated("No projects yet. New project makes one."),
-            .local => translated("No projects on this Mac yet. New project makes one."),
-            .dev => "",
-            .folder => translated("No projects in this folder yet."),
-            .cloud => translated("Nothing shared on Cloud yet. Share on Cloud, from a project's menu, puts one there."),
-            .space => translated("No projects in this space yet. New project makes one."),
-            .settings => "",
-        };
-        try u.text(.{
-            .x = c.x + pad,
-            .y = c.y + 8,
-            .w = c.w - 2 * pad,
-            .h = 20,
-        }, empty, .{
-            .size = 13,
-            .color = t.text2,
-        });
-        return;
-    }
+    if (s.items.len == 0) return empty.draw(u, t, c, emptyState(s));
     try u.beginClip(c);
     const sections = grouped(s);
     if (s.layout == .list and !sections) try u.rect(.{
@@ -997,6 +1086,7 @@ fn marksOf(kind: Kind) []const []const u8 {
         .cloud => &.{icons.globe},
         // Shared: the Cloud site is the site, whether or not this Mac holds a copy.
         .both => &.{icons.globe},
+        .server => &.{icons.stack},
     };
 }
 

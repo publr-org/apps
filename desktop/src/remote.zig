@@ -37,15 +37,16 @@ pub fn tokenFor(
 }
 
 /// The project's apps, as its Publr lists them (`apps.files`, then each `app.zon` by
-/// `apps.read`). Empty when it cannot be reached or refuses.
-pub fn apps(io: std.Io, arena: std.mem.Allocator, address: []const u8, token: []const u8) []project.App {
+/// `apps.read`). Null when they could not be read: unreachable, refused, or something in
+/// front of the site (a proxy's sign-in) answering instead.
+pub fn apps(io: std.Io, arena: std.mem.Allocator, address: []const u8, token: []const u8) ?[]project.App {
     const base = std.mem.trimEnd(u8, address, "/");
     const Files = struct {
         files: []const struct {
             path: []const u8,
         } = &.{},
     };
-    const listed = call(Files, io, arena, base, "apps.files", "{}", token) orelse return &.{};
+    const listed = call(Files, io, arena, base, "apps.files", "{}", token) orelse return null;
     var found: std.ArrayList(project.App) = .empty;
     for (listed.files) |file| {
         // `<app>/app.zon`, one level down.
@@ -79,9 +80,14 @@ fn call(
         .token = token,
     }) catch return null;
     if (reply.status != .ok or reply.body.len > reply_bytes_max) return null;
-    return std.json.parseFromSliceLeaky(Out, arena, reply.body, .{
+    // `/api/<operation>` answers `{ "result": <its answer>, "meta": … }`.
+    const Envelope = struct {
+        result: Out,
+    };
+    const answered = std.json.parseFromSliceLeaky(Envelope, arena, reply.body, .{
         .ignore_unknown_fields = true,
-    }) catch null;
+    }) catch return null;
+    return answered.result;
 }
 
 /// The last line of `text` with something on it: what a failed command said last.
