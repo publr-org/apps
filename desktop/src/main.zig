@@ -3709,7 +3709,7 @@ const RemoteJob = struct {
         }
         switch (self.kind) {
             .apps => if (token) |t| {
-                self.apps = remote.apps(io, a, self.live, t);
+                self.apps = remote.apps(io, a, env_map, self.live, t);
             },
             .clone => self.clone(a),
         }
