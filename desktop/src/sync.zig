@@ -3,7 +3,7 @@
 //! Cloud moved past is brought up to date (`publr pull`, its server stopped first: only what
 //! changed comes down). A folder not yet signed in to its project is signed in through
 //! Cloud's sign-on (`publr login --sign-on`), nothing to approve. Sending work up is the
-//! person's: `send` runs `publr push`, a branch someone reviews on Cloud.
+//! person's: `send` runs `publr push`, a branch someone reviews on its site.
 //!
 //! Every decision is made on the main thread; a job only runs one command and hands back.
 
@@ -19,7 +19,7 @@ pub const State = enum {
     /// Work of the folder's own not on Cloud yet.
     unsent,
     sending,
-    /// Sent, waiting for someone to review it on Cloud.
+    /// Sent, waiting for someone to review it on its site.
     waiting,
     signing_in,
     failed,
@@ -117,7 +117,7 @@ const Entry = struct {
     checked_ms: i64 = 0,
     /// Signed in once already this run: a second refusal is not tried again.
     signed_in: bool = false,
-    /// While waiting: where its branch is reviewed on Cloud.
+    /// While waiting: where its branch is reviewed on its site.
     review: []u8 = &.{},
     /// Once failed: why, as the command said it (`reasonOf`).
     why: []u8 = &.{},
@@ -267,7 +267,7 @@ pub fn init(options: struct {
     shared.running = options.running;
 }
 
-/// Where the folder's sent work is reviewed on Cloud; null when nothing waits.
+/// Where the folder's sent work is reviewed on its site; null when nothing waits.
 pub fn reviewOf(name: []const u8) ?[]const u8 {
     const e = shared.entries.get(name) orelse return null;
     if (e.state != .waiting or e.review.len == 0) return null;
