@@ -543,6 +543,9 @@ msgstr "Wysyłanie do Cloud…"
 msgid "Sent for review"
 msgstr "Wysłano do przeglądu"
 
+msgid "Changes to settle"
+msgstr "Zmiany do rozstrzygnięcia"
+
 msgid "Signing in…"
 msgstr "Logowanie…"
 

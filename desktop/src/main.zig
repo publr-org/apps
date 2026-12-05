@@ -1938,6 +1938,8 @@ fn viewSite(folder: []const u8, live: []const u8) void {
 /// site at the address it gave, where the browser keeps its own sign-in.
 fn openReview(name: []const u8, live: []const u8) void {
     const review = syncing.reviewOf(name) orelse return;
+    // Pulled changes to settle wait on the folder's own admin, not the site's.
+    if (syncing.stateOf(name) == .settling) return openLocalInBrowser(name, pathOf(review));
     if (servers.find(live) != null) {
         if (std.mem.indexOf(u8, review, "://") == null) return openInBrowserAt("", live, review);
         const a = frame_arena.allocator();

@@ -21,6 +21,9 @@ pub const State = enum {
     sending,
     /// Sent, waiting for someone to review it on its site.
     waiting,
+    /// The site's changes pulled into its own work, some changed on both sides: settled on
+    /// the folder's own admin before it sends or takes anything more.
+    settling,
     signing_in,
     failed,
 
@@ -33,6 +36,7 @@ pub const State = enum {
             .unsent => translated("Changes not on Cloud yet"),
             .sending => translated("Sending to Cloud\u{2026}"),
             .waiting => translated("Sent for review"),
+            .settling => translated("Changes to settle"),
             .signing_in => translated("Signing in\u{2026}"),
             .failed => translated("Couldn\u{2019}t reach Cloud"),
         };
@@ -270,7 +274,7 @@ pub fn init(options: struct {
 /// Where the folder's sent work is reviewed on its site; null when nothing waits.
 pub fn reviewOf(name: []const u8) ?[]const u8 {
     const e = shared.entries.get(name) orelse return null;
-    if (e.state != .waiting or e.review.len == 0) return null;
+    if ((e.state != .waiting and e.state != .settling) or e.review.len == 0) return null;
     return e.review;
 }
 
@@ -411,6 +415,9 @@ const Where = struct {
     media: bool = true,
     media_bytes: u64 = 0,
     review: []const u8 = "",
+    /// Pulled changes wait to be settled on the folder's admin, at `settle`.
+    settling: bool = false,
+    settle: []const u8 = "",
 };
 
 /// After a failure, Home drawn again once `recheck_ms` passed, which asks again: a failure
@@ -451,9 +458,9 @@ fn finished(job: *Job) void {
                 e.state = .failed;
                 return;
             };
-            e.state = if (where.unsent) .unsent else if (where.waiting) .waiting else .up_to_date;
+            e.state = if (where.settling) .settling else if (where.unsent) .unsent else if (where.waiting) .waiting else .up_to_date;
             if (e.review.len > 0) shared.gpa.free(e.review);
-            e.review = shared.gpa.dupe(u8, where.review) catch &.{};
+            e.review = shared.gpa.dupe(u8, if (where.settling) where.settle else where.review) catch &.{};
             e.media = where.media;
             e.media_bytes = where.media_bytes;
             // A folder with nothing of its own (or all of it merged), or whose work the review
@@ -465,7 +472,9 @@ fn finished(job: *Job) void {
         },
         .pull => {
             if (job.exit == own_work_code) {
+                // Its own work, or pulled changes waiting to be settled: the check tells.
                 e.state = .unsent;
+                start(job.name, .check, false, "");
                 return;
             }
             e.state = if (job.exit == 0) .up_to_date else .failed;
