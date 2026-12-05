@@ -8,7 +8,7 @@ const core = @import("publr_cli");
 pub const Site = struct {
     name: []const u8,
     running: bool,
-    /// The site's address ("http://localhost:8103"); empty until it first started.
+    /// The site's address ("http://shop.localhost"); empty until it first started.
     address: []const u8,
     /// Its folder, wherever it is.
     folder: []const u8,
@@ -193,7 +193,8 @@ pub const Sites = struct {
     pub fn signInLink(self: *Sites, name: []const u8, path: []const u8) ![:0]u8 {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const config = try core.Config.load(self.io, arena.allocator(), self.env);
+        var config = try core.Config.load(self.io, arena.allocator(), self.env);
+        config.command = self.command_path;
         var site = try locate(&config, name);
         const publr = try core.versions.binary_for(&config, site);
         const was_running = core.server.running(self.io, site);
@@ -229,6 +230,7 @@ pub const Sites = struct {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var config = core.Config.load(self.io, arena.allocator(), self.env) catch return null;
+        config.command = self.command_path;
         const site = core.project.new(&config, name, self.command_path, .{
             .admin = admin,
             .admin_only = how != .starter,
@@ -309,7 +311,8 @@ pub const Sites = struct {
     pub fn start(self: *Sites, name: []const u8) void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const config = core.Config.load(self.io, arena.allocator(), self.env) catch return;
+        var config = core.Config.load(self.io, arena.allocator(), self.env) catch return;
+        config.command = self.command_path;
         var site = locate(&config, name) catch return;
         const publr = core.versions.binary_for(&config, site) catch |e| {
             return std.debug.print("desktop: {s}'s Publr: {t}\n", .{ name, e });
@@ -353,6 +356,7 @@ pub const Sites = struct {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var config = try core.Config.load(self.io, arena.allocator(), self.env);
+        config.command = self.command_path;
         const chosen = if (path.len > 0) try core.versions.resolve(&config, path) else "";
         const named = name orelse {
             config.publr = chosen;

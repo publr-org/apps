@@ -1882,7 +1882,7 @@ fn authorityOf(address: []const u8) []const u8 {
 
 /// Whether `address` is one of the project's own: its site, its admin, a copy of it on
 /// Cloud (`<slug>--<copy>`), or on this Mac its site's address with a name in front
-/// (`admin.localhost:8108`).
+/// (`admin.shop.localhost`).
 fn projectsOwn(pt: *const ProjectTab, address: []const u8) bool {
     const there = authorityOf(address);
     if (there.len == 0) return false;
@@ -2051,13 +2051,12 @@ fn hostOnly(url: []const u8) []const u8 {
     return rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
 }
 
-/// Whether `host` is the admin of the tab's site on this Mac (`admin.localhost:<port>`).
+/// Whether `host` is the admin of the tab's site on this Mac: `admin.` before the site's own
+/// (`admin.shop.localhost` beside `shop.localhost`).
 fn isLocalAdmin(pt: *const ProjectTab, host: []const u8) bool {
     if (pt.folder.len == 0) return false;
     const s = sites.find(pt.folder) orelse return false;
-    const own = hostOnly(s.address);
-    const port = own[(std.mem.lastIndexOfScalar(u8, own, ':') orelse return false)..];
-    return std.mem.startsWith(u8, host, "admin.localhost") and std.mem.eql(u8, host["admin.localhost".len..], port);
+    return links.adminOf(hostOnly(s.address), host);
 }
 
 fn loadIn(t: Tab, address: []const u8) void {
@@ -4404,13 +4403,13 @@ fn buildLink(b: links.Build) void {
     );
 }
 
-/// The project on this Mac whose admin is at `origin`: a local one by its port (the admin is
-/// on `admin.localhost:<port>`), a folder linked to Cloud by its project's address.
+/// The project on this Mac whose admin is at `origin`: a local one by its name (the admin of
+/// `http://shop.localhost` is `http://admin.shop.localhost`), a folder linked to Cloud by its
+/// project's address.
 fn siteOfAdmin(origin: []const u8) ?sites_module.Site {
     const host = links.hostOf(origin);
     if (links.local(host)) {
-        const port = links.portOf(origin);
-        for (sites.list.items) |s| if (s.address.len > 0 and links.portOf(s.address) == port) return s;
+        for (sites.list.items) |s| if (s.address.len > 0 and links.adminOf(hostOnly(s.address), hostOnly(origin))) return s;
         return null;
     }
     const slug = cloudSlugOf(host);

@@ -9,7 +9,7 @@ const ai_tools = @import("ai_tools.zig");
 pub const prompt_max = 64 * 1024;
 
 pub const Build = struct {
-    /// The admin's origin (`http://admin.localhost:8103`), without a path.
+    /// The admin's origin (`http://admin.shop.localhost`), without a path.
     site: []const u8,
     tool: ai_tools.Tool,
     /// The person's words and Publr's instructions for the tool.
@@ -81,12 +81,13 @@ pub fn hostOf(origin: []const u8) []const u8 {
     return after[0..end];
 }
 
-/// The port of an origin, its scheme's when none is written.
-pub fn portOf(origin: []const u8) u16 {
-    const after = if (std.mem.indexOf(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
-    const end = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
-    if (std.mem.lastIndexOfScalar(u8, after[0..end], ':')) |c| return std.fmt.parseInt(u16, after[c + 1 .. end], 10) catch 0;
-    return if (std.ascii.startsWithIgnoreCase(origin, "https:")) 443 else 80;
+/// Whether `admin` (`host[:port]`) is the admin of the site at `site` (`host[:port]`): the
+/// site's name with `admin.` in front, on the same port (`admin.shop.localhost` of
+/// `shop.localhost`).
+pub fn adminOf(site: []const u8, admin: []const u8) bool {
+    const prefix = "admin.";
+    return site.len > 0 and admin.len == site.len + prefix.len and
+        std.ascii.startsWithIgnoreCase(admin, prefix) and std.ascii.eqlIgnoreCase(admin[prefix.len..], site);
 }
 
 /// A host of this Mac: `localhost`, `127.0.0.1`, or a name under `.localhost`.
@@ -119,11 +120,14 @@ fn decoded(a: std.mem.Allocator, text: []const u8) ?[]const u8 {
 test "a Build link" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const link = parse(arena.allocator(), "publr://build?site=http%3A%2F%2Fadmin.localhost%3A8103&tool=claude&prompt=make+a+shop%20for+%C5%BC").?;
-    try std.testing.expectEqualStrings("http://admin.localhost:8103", link.build.site);
+    const link = parse(arena.allocator(), "publr://build?site=http%3A%2F%2Fadmin.shop.localhost&tool=claude&prompt=make+a+shop%20for+%C5%BC").?;
+    try std.testing.expectEqualStrings("http://admin.shop.localhost", link.build.site);
     try std.testing.expectEqual(ai_tools.Tool.claude, link.build.tool);
     try std.testing.expectEqualStrings("make a shop for \u{17C}", link.build.prompt);
-    try std.testing.expectEqual(@as(u16, 8103), portOf(link.build.site));
+    try std.testing.expect(adminOf("shop.localhost", "admin.shop.localhost"));
+    try std.testing.expect(adminOf("shop.localhost:8103", "admin.shop.localhost:8103"));
+    try std.testing.expect(!adminOf("shop.localhost", "admin.shop-2.localhost"));
+    try std.testing.expect(!adminOf("shop.localhost:8103", "admin.shop.localhost"));
     try std.testing.expect(local(hostOf(link.build.site)));
 }
 
