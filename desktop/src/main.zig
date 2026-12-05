@@ -1205,6 +1205,7 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
     // Back from installing a tool, or from Cursor's own Install.
     if (event == .focus and event.focus) {
         tools.check();
+        freshenSites();
         redrawAll();
     }
     if (open_sheet != null) switch (event) {
@@ -1911,6 +1912,21 @@ fn appThumbName(buf: []u8, folder: []const u8, app: []const u8) []const u8 {
 }
 
 /// Each app's picture: the one kept from before at once, a new one taken off screen.
+/// When freshenSites last read the sites again, in seconds.
+var freshened_at: i64 = 0;
+
+/// Back in Desktop: the sites read again, since an agent or the `publr` command may have
+/// started one or changed its pages meanwhile, and the pictures of running sites and of the
+/// open projects' apps taken again. At most once in 20 seconds.
+fn freshenSites() void {
+    const now = Io.Clock.real.now(io).toSeconds();
+    if (now - freshened_at < 20) return;
+    freshened_at = now;
+    refreshSites();
+    for (sites.list.items) |s| if (s.running) thumbs.take(s.name, s.address);
+    for (tabs.items) |t| if (t.project) |pt| if (pt.folder.len > 0) takeAppThumbs(pt.folder, pt.apps);
+}
+
 fn takeAppThumbs(folder: []const u8, apps: []const project.App) void {
     var names: [32][]const u8 = undefined;
     var bufs: [32][256]u8 = undefined;
