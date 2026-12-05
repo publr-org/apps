@@ -36,13 +36,48 @@ fn link(gpa: std.mem.Allocator, io: std.Io, bundled: []const u8, bin: []const u8
         try cwd.deleteFile(io, at);
     } else |err| switch (err) {
         error.FileNotFound => {},
-        // A `publr` put there another way, as the install script copies it: left as it is.
-        error.NotLink => return,
+        // A `publr` put there another way: the command, as the install script copies it, is
+        // left as it is; a Publr server binary there (an old install) hides the command, so it
+        // is moved aside as `publr-<its version>` and the command linked in its place.
+        error.NotLink => {
+            if (isCommand(gpa, io, at)) return;
+            try moveAside(gpa, io, at, bin);
+        },
         else => return err,
     }
 
     try cwd.createDirPath(io, bin);
     try cwd.symLink(io, bundled, at, .{});
+}
+
+/// The program at `path` is the `publr` command, not a Publr server: its help says so. One that
+/// cannot be run is taken for the command, so nothing is moved on a doubt.
+fn isCommand(gpa: std.mem.Allocator, io: std.Io, path: []const u8) bool {
+    const result = std.process.run(gpa, io, .{
+        .argv = &.{ path, "--help" },
+    }) catch return true;
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    const said = if (result.stdout.len > 0) result.stdout else result.stderr;
+    return std.mem.indexOf(u8, said, "Usage: publr [--db") == null;
+}
+
+/// The Publr server at `at` renamed `publr-<version>` beside it, kept, not deleted.
+fn moveAside(gpa: std.mem.Allocator, io: std.Io, at: []const u8, bin: []const u8) !void {
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ at, "--version" },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    // `publr 0.4.1`
+    const words = std.mem.trim(u8, result.stdout, " \n");
+    const version = if (std.mem.lastIndexOfScalar(u8, words, ' ')) |space| words[space + 1 ..] else "old";
+    const name = try std.fmt.allocPrint(gpa, "publr-{s}", .{version});
+    defer gpa.free(name);
+    const to = try std.fs.path.join(gpa, &.{ bin, name });
+    defer gpa.free(to);
+    try std.Io.Dir.cwd().rename(at, std.Io.Dir.cwd(), to, io);
+    std.debug.print("desktop: a Publr server binary was where the publr command goes; kept as {s}\n", .{to});
 }
 
 /// The line the install script adds, added to the shell's profile once: zsh's `.zshrc` or

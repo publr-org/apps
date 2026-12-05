@@ -58,11 +58,10 @@ pub fn use(choice: Choice) void {
     inline for (files, 0..) |f, i| if (std.mem.eql(u8, f.code, code)) {
         if (loaded[i] == null) {
             const sources = [_]catalog_module.Source{.{
-                .provider = "desktop",
-                .first_party = true,
+                .domain = "desktop",
                 .po = f.po,
             }};
-            loaded[i] = catalog_module.Catalog.init(std.heap.page_allocator, f.code, &sources, &.{}) catch |e| {
+            loaded[i] = catalog_module.Catalog.init(std.heap.page_allocator, f.code, &sources) catch |e| {
                 std.debug.print("desktop: the {s} translation: {t}\n", .{ f.code, e });
                 return;
             };
@@ -85,20 +84,20 @@ fn base(code: []const u8) []const u8 {
 
 pub fn translated(text: []const u8) []const u8 {
     const c = current orelse return text;
-    return c.lookup("", text, null) orelse text;
+    return c.lookup("desktop", "", text, null) orelse text;
 }
 
 /// The same words meaning another thing, told apart by `context` ("verb").
 pub fn translated_in(context: []const u8, text: []const u8) []const u8 {
     const c = current orelse return text;
-    return c.lookup(context, text, null) orelse text;
+    return c.lookup("desktop", context, text, null) orelse text;
 }
 
 /// The form for `count` (Polish has three); `{count}` in it is left for `fill`.
 pub fn translated_count(one: []const u8, other: []const u8, count: u64) []const u8 {
     const english = if (count == 1) one else other;
     const c = current orelse return english;
-    return c.lookup("", one, @floatFromInt(count)) orelse english;
+    return c.lookup("desktop", "", one, @floatFromInt(count)) orelse english;
 }
 
 /// `text` with each `{name}` replaced by `values.name` (text or a number), in `buf`; as much

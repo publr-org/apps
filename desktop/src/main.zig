@@ -317,6 +317,7 @@ pub fn main(init: std.process.Init) !void {
     support_dir = try std.fs.path.join(gpa, &.{ home_dir, "Library/Application Support/Publr Desktop" });
     Io.Dir.cwd().createDirPath(io, support_dir) catch {};
     loadAppLanguage();
+    loadTerminal();
     loadSidebar();
     platform.spawn(command_line.ensure, .{ gpa, io, env }) catch {};
 
@@ -348,7 +349,10 @@ pub fn main(init: std.process.Init) !void {
     rename_field = .init(gpa);
     address_field = .init(gpa);
     admin_field = .init(gpa);
-    prompt_field = .init(gpa);
+    for (&input_fields) |*field| {
+        field.* = .init(gpa);
+        field.max_len = 2000;
+    }
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
     cloud.refresh();
@@ -1171,7 +1175,32 @@ fn siteMenu(name: []const u8) []const home.MenuItem {
 
 // Events.
 
+/// When the last key or click reached a field, by the wall clock: the caret stays on after it.
+var typed_ms: i64 = 0;
+/// How long the caret is on, then off, while a field takes typing.
+const blink_ms: i64 = 530;
+
+/// The caret blinks while a field takes typing, steady for a moment after each key or click.
+fn blink(win: *platform.Window, event: platform.Event) void {
+    const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    switch (event) {
+        .text, .text_command, .mouse_down => {
+            typed_ms = now;
+            u.caret_off = false;
+        },
+        .frame => if (win.text_input) {
+            const off = @mod(@divFloor(now - typed_ms, blink_ms), 2) == 1;
+            if (off != u.caret_off) {
+                u.caret_off = off;
+                redrawAll();
+            }
+        },
+        else => {},
+    }
+}
+
 fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
+    blink(win, event);
     // Back from installing a tool, or from Cursor's own Install.
     if (event == .focus and event.focus) {
         tools.check();
@@ -2397,11 +2426,21 @@ var welcome_hover: welcome.Target = .none;
 var welcome_step: welcome.Step = .start;
 var welcome_choice: ?welcome.Choice = null;
 /// The welcome's last step: what to build, the tool it goes to, and how Build stands.
-var prompt_field: ui.TextField = undefined;
+/// One field per input the picked kind asks, and the one typing goes to.
+var input_fields: [welcome.inputs_max]ui.TextField = undefined;
+var input_focus: usize = 0;
 var builder: ?ai_tools.Tool = null;
 var builder_list: [handoff.tools.len]ai_tools.Tool = undefined;
 var building: ?[]const u8 = null;
 var build_problem: ?[]const u8 = null;
+/// The kinds of app the step offers, Publr's presets then no app, loaded once; each preset's
+/// name beside it, empty for no app.
+var kind_list: [welcome.kinds_max]welcome.Kind = undefined;
+var kind_names: [welcome.kinds_max][]const u8 = undefined;
+var kind_count: usize = 0;
+var kind_pick: usize = 0;
+var kinds_loading: bool = false;
+var kinds_problem: ?[]const u8 = null;
 
 fn builders() []const ai_tools.Tool {
     return tools.connected(&handoff.tools, &builder_list);
@@ -2420,9 +2459,16 @@ fn welcomeState() welcome.State {
         .email = &admin_field,
         .problem = adminProblem(admin_field.value()),
         .tools = tools.rows(&tool_rows),
+        .terminals = terminal_found,
+        .terminal = chosenTerminal(),
+        .terminal_recommended = terminal_recommended,
         .signing_in = cloud.status == .signing_in,
         .cloud_problem = if (cloud.status == .signed_out) cloud.problem else null,
-        .prompt = &prompt_field,
+        .kinds = kind_list[0..kind_count],
+        .kind = kind_pick,
+        .kinds_problem = kinds_problem,
+        .fields = &input_fields,
+        .focus = input_focus,
         .builders = builders(),
         .builder = builder,
         .building = building,
@@ -2432,7 +2478,8 @@ fn welcomeState() welcome.State {
 }
 
 fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
-    const typing = (welcome_step == .email or welcome_step == .build) and building == null;
+    const typing = building == null and
+        (welcome_step == .email or (welcome_step == .build and input_focus < pickedInputs()));
     switch (event) {
         .mouse_move => |m| {
             const h = welcome.hit(welcomeState(), u, m.x, m.y);
@@ -2440,7 +2487,7 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 welcome_hover = h;
                 win.setCursor(switch (h) {
                     .none => .arrow,
-                    .field, .prompt => .text,
+                    .field, .input_0, .input_1, .input_2, .input_3 => .text,
                     else => .pointer,
                 });
                 redrawAll();
@@ -2462,7 +2509,20 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 } else tools.connect(welcome.toolOf(h).?);
                 redrawAll();
             },
-            .field, .prompt, .none => {},
+            .terminal_0, .terminal_1, .terminal_2, .terminal_3, .terminal_4 => |h| {
+                const i = welcome.terminalOf(h).?;
+                if (i < terminal_found.len) chooseTerminal(terminal_found[i]);
+            },
+            .kind_0, .kind_1, .kind_2, .kind_3, .kind_4, .kind_5 => |h| {
+                kind_pick = welcome.kindOf(h).?;
+                input_focus = 0;
+                redrawAll();
+            },
+            .input_0, .input_1, .input_2, .input_3 => |h| {
+                input_focus = welcome.inputOf(h).?;
+                redrawAll();
+            },
+            .field, .none => {},
         },
         .text_command => |c| switch (c) {
             .enter => if (welcome_step == .start) primaryAction() else nextWelcome(),
@@ -2472,6 +2532,12 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 .email => showWelcomeStep(.without_cloud),
                 .tools => closeSheet(),
                 .build => if (building == null) closeSheet(),
+            },
+            // Tab moves between what the picked kind asks.
+            .tab, .backtab => if (welcome_step == .build and pickedInputs() > 1) {
+                const n = pickedInputs();
+                input_focus = if (c == .tab) (input_focus + 1) % n else (input_focus + n - 1) % n;
+                redrawAll();
             },
             else => if (typing and welcomeField().handle(event)) welcomeTyped(),
         },
@@ -2489,13 +2555,21 @@ fn showWelcomeStep(step: welcome.Step) void {
         const list = builders();
         if (builder == null or std.mem.indexOfScalar(ai_tools.Tool, list, builder.?) == null)
             builder = if (list.len > 0) list[0] else null;
+        loadKinds();
     }
     window.setTextInput(step == .email or step == .build);
     redrawAll();
 }
 
+/// How many inputs the picked kind asks, as the step shows them.
+fn pickedInputs() usize {
+    // Asked only of a tool: built by hand, nothing is.
+    if (kind_pick >= kind_count or builder == null) return 0;
+    return @min(kind_list[kind_pick].inputs.len, welcome.inputs_max);
+}
+
 fn welcomeField() *ui.TextField {
-    return if (welcome_step == .build) &prompt_field else &admin_field;
+    return if (welcome_step == .build) &input_fields[input_focus] else &admin_field;
 }
 
 fn welcomeTyped() void {
@@ -2516,8 +2590,8 @@ fn nextWelcome() void {
         .start => primaryAction(),
         .without_cloud => if (welcome_choice == .one_account) showWelcomeStep(.email) else showWelcomeStep(.tools),
         .email => if (sites.setDefaultAdmin(admin_field.value())) showWelcomeStep(.tools),
-        // Build only when a tool that takes a prompt is connected; otherwise the dashboard.
-        .tools => if (builders().len > 0) showWelcomeStep(.build) else closeSheet(),
+        // What the person is making comes next, with a tool connected or not.
+        .tools => showWelcomeStep(.build),
         .build => startBuild(),
     }
 }
@@ -2526,18 +2600,35 @@ fn nextWelcome() void {
 /// the chosen tool in its folder and the project opens here.
 fn startBuild() void {
     if (!welcome.ready(welcomeState())) return;
+    const kind = kind_list[kind_pick];
+    const asked = kind.inputs[0..pickedInputs()];
+    const answers = gpa.alloc(sites_module.Answer, asked.len) catch return;
+    var first: []const u8 = "";
+    for (asked, answers, 0..) |input, *answer, i| {
+        const value = std.mem.trim(u8, input_fields[i].value(), " ");
+        answer.* = .{
+            .name = input.name,
+            .value = gpa.dupe(u8, value) catch "",
+        };
+        if (first.len == 0) first = withoutScheme(value);
+    }
     var buf: [64]u8 = undefined;
-    const name = buildName(std.mem.trim(u8, prompt_field.value(), " "), &buf) orelse {
+    // Named from the first answer (a site's address without its https://www.), else the kind.
+    const name = buildName(if (first.len > 0) first else kind.label, &buf) orelse {
+        freeAnswers(answers);
         build_problem = translated("Couldn\u{2019}t find a free name for the project.");
         return redrawAll();
     };
     loadSavedAdmin();
-    const job = gpa.create(BuildJob) catch return;
+    const preset = kind_names[kind_pick];
+    const job = gpa.create(BuildJob) catch return freeAnswers(answers);
     job.* = .{
         .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
         .admin = gpa.dupe(u8, defaultAccount()) catch return gpa.destroy(job),
-        .prompt = gpa.dupe(u8, std.mem.trim(u8, prompt_field.value(), " ")) catch return gpa.destroy(job),
-        .tool = builder.?,
+        .answers = answers,
+        .start = if (preset.len > 0) .{ .preset = preset } else .no_app,
+        // No app, or no tool connected: nobody to hand it to; the project opens here.
+        .tool = if (kind.none) null else builder,
     };
     building = translated("Making the project\u{2026}");
     build_problem = null;
@@ -2549,6 +2640,20 @@ fn startBuild() void {
         build_problem = translated("The project could not be made.");
         redrawAll();
     };
+}
+
+fn freeAnswers(answers: []const sites_module.Answer) void {
+    for (answers) |answer| gpa.free(answer.value);
+    gpa.free(answers);
+}
+
+/// An address without `https://` and `www.`, so a project is named after the site itself.
+fn withoutScheme(value: []const u8) []const u8 {
+    var rest = value;
+    for ([_][]const u8{ "https://", "http://", "www." }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(rest, prefix)) rest = rest[prefix.len..];
+    }
+    return rest;
 }
 
 /// A free site name from the prompt: its words, then -2 to -9 when taken; "my-site" when the
@@ -2569,12 +2674,15 @@ fn buildName(prompt: []const u8, buf: []u8) ?[]const u8 {
 const BuildJob = struct {
     name: []const u8,
     admin: []const u8,
-    prompt: []const u8,
-    tool: ai_tools.Tool,
-    ok: bool = false,
+    /// The person's answers to what the kind asks, each value in `gpa`.
+    answers: []const sites_module.Answer,
+    start: sites_module.Start,
+    /// The tool it is handed to; null built by hand.
+    tool: ?ai_tools.Tool,
+    made: ?sites_module.Made = null,
 
     fn run(self: *BuildJob) void {
-        self.ok = sites.make(self.name, self.admin);
+        self.made = sites.make(self.name, self.admin, self.start, self.answers, if (self.tool) |tool| tool.name() else "");
         platform.runOnMain(self, done);
     }
 
@@ -2583,29 +2691,89 @@ const BuildJob = struct {
         defer {
             gpa.free(self.name);
             gpa.free(self.admin);
-            gpa.free(self.prompt);
+            freeAnswers(self.answers);
+            if (self.made) |made| if (made.message.len > 0) gpa.free(made.message);
             gpa.destroy(self);
         }
         building = null;
-        if (!self.ok) {
+        const made = self.made orelse {
             build_problem = translated("The project could not be made. Try again, or take the dashboard.");
             window.setTextInput(true);
             return redrawAll();
-        }
+        };
         refreshSites();
-        var cb: [1100]u8 = undefined;
-        const command = tools.commandPath(self.tool, &cb) orelse "";
-        const folder = sites.folderOf(self.name);
-        if (folder.len == 0 or !handoff.start(gpa, io, env_map, self.tool, command, folder, self.prompt)) {
-            // The prompt is not lost: it waits on the clipboard for the person to paste.
-            std.debug.print("desktop: could not start {s} in {s}\n", .{ self.tool.name(), folder });
-            platform.setClipboardText(self.prompt);
-        }
-        prompt_field.set("");
+        // The preset's first message goes to the tool; built by hand, the project opens here.
+        if (self.tool) |tool| if (made.message.len > 0) handOff(tool, self.name, made.message);
+        for (&input_fields) |*field| field.set("");
         closeSheet();
         view = .local;
         openLocal(self.name);
         if (sites.find(self.name)) |s| thumbs.take(s.name, s.address);
+    }
+};
+
+/// `message` handed to `tool` in the project's folder; on the clipboard when it cannot start.
+fn handOff(tool: ai_tools.Tool, name: []const u8, message: []const u8) void {
+    var cb: [1100]u8 = undefined;
+    const command = tools.commandPath(tool, &cb) orelse "";
+    const folder = sites.folderOf(name);
+    if (folder.len > 0 and handoff.start(gpa, io, env_map, chosenTerminal(), tool, command, folder, message)) return;
+    // The message is not lost: it waits on the clipboard for the person to paste.
+    std.debug.print("desktop: could not start {s} in {s}\n", .{ tool.name(), folder });
+    platform.setClipboardText(message);
+}
+
+/// The kinds of app the welcome offers, read once from Publr off the main thread; no app
+/// always last.
+fn loadKinds() void {
+    if (kind_count > 0 or kinds_loading) return;
+    kinds_loading = true;
+    kinds_problem = null;
+    const job = gpa.create(KindsJob) catch return;
+    job.* = .{};
+    platform.spawn(KindsJob.run, .{job}) catch {
+        gpa.destroy(job);
+        kinds_loading = false;
+    };
+}
+
+const KindsJob = struct {
+    found: ?[]sites_module.Preset = null,
+
+    fn run(self: *KindsJob) void {
+        self.found = sites.presets();
+        platform.runOnMain(self, done);
+    }
+
+    fn done(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *KindsJob = @ptrCast(@alignCast(ctx));
+        defer gpa.destroy(self);
+        kinds_loading = false;
+        const found = self.found orelse {
+            kinds_problem = translated("This Publr has no kinds of app to offer. Update Publr, or take the dashboard.");
+            return redrawAll();
+        };
+        defer gpa.free(found);
+        var count: usize = 0;
+        for (found) |preset| {
+            if (count == welcome.kinds_max - 1) break;
+            kind_list[count] = .{
+                .label = preset.label,
+                .description = preset.description,
+                .inputs = preset.inputs,
+            };
+            kind_names[count] = preset.name;
+            count += 1;
+        }
+        kind_list[count] = .{
+            .label = translated("No app"),
+            .description = translated("The admin and its data alone, for a backend or an internal tool"),
+            .none = true,
+        };
+        kind_names[count] = "";
+        kind_count = count + 1;
+        kind_pick = 0;
+        redrawAll();
     }
 };
 
@@ -3497,7 +3665,7 @@ const NewSite = struct {
     ok: bool = false,
 
     fn run(self: *NewSite) void {
-        self.ok = sites.make(self.name, self.admin);
+        self.ok = sites.make(self.name, self.admin, .starter, &.{}, "") != null;
         platform.runOnMain(self, done);
     }
 
@@ -4457,6 +4625,9 @@ fn settingsState() settings.State {
         .app_language = app_language.label(),
         .project_language = projectLanguageLabel(settings_language),
         .tools = tools.rows(&tool_rows),
+        .terminals = terminal_found,
+        .terminal = chosenTerminal(),
+        .terminal_recommended = terminal_recommended,
         .version = updating.version,
         .update_line = updateLine(),
         .update_button = updateButton(),
@@ -4523,6 +4694,7 @@ fn clickSettings(t: settings.Target) void {
         .change_app_language => openLanguageSheet(.app),
         .change_project_language => openLanguageSheet(.projects),
         .connect_tool => |tool| tools.connect(tool),
+        .terminal => |i| if (i < terminal_found.len) chooseTerminal(terminal_found[i]),
         .update => clickUpdate(),
         .projects_update => {
             setProjectsUpdate(!projectsUpdate());
@@ -4722,4 +4894,39 @@ fn choosePublr(name: ?[]const u8, clear: bool) void {
         gpa.destroy(job);
         return;
     };
+}
+
+// The terminal AI tools start in.
+
+const terminals = @import("terminals.zig");
+
+var terminal_list: [terminals.all.len]terminals.Terminal = undefined;
+/// The terminals on this Mac, found at start.
+var terminal_found: []const terminals.Terminal = &.{};
+/// The one the person chose (welcome, Settings), or null: the recommended one.
+var terminal_pick: ?terminals.Terminal = null;
+var terminal_recommended: terminals.Terminal = .terminal;
+
+fn terminalPath(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}/terminal", .{support_dir}) catch "";
+}
+
+fn loadTerminal() void {
+    terminal_found = terminals.found(io, &terminal_list);
+    terminal_recommended = terminals.recommended(gpa, io, terminal_found);
+    var pb: [1024]u8 = undefined;
+    terminal_pick = terminals.load(io, terminalPath(&pb), terminal_found);
+}
+
+/// The terminal a tool starts in: the one chosen, else the recommended one.
+fn chosenTerminal() terminals.Terminal {
+    return terminal_pick orelse terminal_recommended;
+}
+
+/// `t` chosen and kept, so the welcome and Settings say the same.
+fn chooseTerminal(t: terminals.Terminal) void {
+    terminal_pick = t;
+    var pb: [1024]u8 = undefined;
+    terminals.save(io, terminalPath(&pb), t) catch |e| std.debug.print("desktop: saving the terminal: {t}\n", .{e});
+    redrawAll();
 }

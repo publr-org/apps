@@ -39,6 +39,30 @@ pub const Standing = struct {
     reason: []const u8,
 };
 
+/// How a new project starts: Publr's own starter page, no app, or a preset's app.
+pub const Start = union(enum) {
+    starter,
+    no_app,
+    preset: []const u8,
+};
+
+/// A project made: its preset's first message for an AI tool, in `gpa`; empty without one.
+pub const Made = struct {
+    message: []const u8 = "",
+};
+
+/// One thing a preset asks the person, and their answer to it.
+pub const Input = core.presets.Input;
+pub const Answer = core.presets.Answer;
+
+/// A kind of app to start with, as Publr lists it.
+pub const Preset = struct {
+    name: []const u8,
+    label: []const u8,
+    description: []const u8,
+    inputs: []const Input,
+};
+
 pub const Sites = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -195,20 +219,73 @@ pub const Sites = struct {
     }
 
     /// Makes a site in the default folder, set up and started, on the newest Publr
-    /// (fetched when this Mac has none yet); false when it failed.
+    /// (fetched when this Mac has none yet); null when it failed.
     /// `admin` is its first admin, signed in from Desktop; empty leaves it to the setup page.
-    pub fn make(self: *Sites, name: []const u8, admin: []const u8) bool {
+    /// `how` is how it starts: Publr's own starter page, no app at all, or a preset's app,
+    /// whose first message for an AI tool comes back in `gpa`, with the person's `answers`.
+    /// `tool` ("Claude Code"), when it is handed to one, is signed in on it as it is made: its
+    /// person made it here, so there is nothing to approve again.
+    pub fn make(self: *Sites, name: []const u8, admin: []const u8, how: Start, answers: []const Answer, tool: []const u8) ?Made {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        var config = core.Config.load(self.io, arena.allocator(), self.env) catch return false;
-        _ = core.project.new(&config, name, self.command_path, .{
+        var config = core.Config.load(self.io, arena.allocator(), self.env) catch return null;
+        const site = core.project.new(&config, name, self.command_path, .{
             .admin = admin,
+            .admin_only = how != .starter,
         }) catch |e| {
             std.debug.print("desktop: new site {s}: {t}\n", .{ name, e });
-            return false;
+            return null;
         };
         self.noteStarted(name);
-        return true;
+        if (tool.len > 0) approve: {
+            const publr = core.versions.binary_for(&config, site) catch break :approve;
+            const kept = site.local.email;
+            _ = core.tool_device.approve(&config, site, publr, if (kept.len > 0) kept else admin, tool) catch |e| {
+                // The tool asks the person in the browser instead, as for any other site.
+                std.debug.print("desktop: signing {s} in on {s}: {t}\n", .{ tool, name, e });
+            };
+        }
+        const preset = switch (how) {
+            .preset => |given| given,
+            .starter, .no_app => return .{},
+        };
+        const applied = core.presets.apply(&config, site, preset, answers) catch |e| {
+            std.debug.print("desktop: preset {s} in {s}: {t}\n", .{ preset, name, e });
+            return null;
+        };
+        return .{
+            .message = self.gpa.dupe(u8, applied.message) catch return null,
+        };
+    }
+
+    /// The kinds of app a new project may start with, from the Publr it would run, each
+    /// string in `gpa`; null when that Publr cannot say (a release before presets).
+    pub fn presets(self: *Sites) ?[]Preset {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const config = core.Config.load(self.io, arena.allocator(), self.env) catch return null;
+        const found = core.presets.list(&config) catch |e| {
+            std.debug.print("desktop: presets: {t}\n", .{e});
+            return null;
+        };
+        const kept = self.gpa.alloc(Preset, found.len) catch return null;
+        for (found, kept) |preset, *one| {
+            const inputs = self.gpa.alloc(Input, preset.inputs.len) catch return null;
+            for (preset.inputs[0..inputs.len], inputs) |input, *copy| copy.* = .{
+                .name = self.gpa.dupe(u8, input.name) catch "",
+                .label = self.gpa.dupe(u8, input.label) catch "",
+                .placeholder = self.gpa.dupe(u8, input.placeholder) catch "",
+                .required = input.required,
+                .multiline = input.multiline,
+            };
+            one.* = .{
+                .name = self.gpa.dupe(u8, preset.name) catch "",
+                .label = self.gpa.dupe(u8, preset.label) catch "",
+                .description = self.gpa.dupe(u8, preset.description) catch "",
+                .inputs = inputs,
+            };
+        }
+        return kept;
     }
 
     /// The admin new sites get (`publr config admin`), in `a`; empty when none is set.

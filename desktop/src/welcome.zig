@@ -2,10 +2,11 @@
 //! First, Publr Cloud, recommended: what it gives, that it is free, and the way in, with using
 //! Publr without Cloud under it. Without Cloud, two ways side by side: each project's admin
 //! account made by hand, or one account for all projects; that one asks for its email on a
-//! step of its own. Then the AI tools on this Mac, each connected with one click. Last, when a
-//! tool that takes a prompt is connected, what the person wants to build: Build makes a
-//! project and hands the prompt to that tool; "Take me to dashboard" skips it. Layout and hit
-//! testing together.
+//! step of its own. Then the AI tools on this Mac, each connected with one click. Last, what
+//! the person is making: a kind of app (Publr's presets, Website first, or no app at all),
+//! a few words about it if they like, and who builds it: a connected tool, or they by hand.
+//! Build makes the project; the tool gets the preset's first message, by hand opens it here.
+//! "Take me to dashboard" skips it. Layout and hit testing together.
 
 const std = @import("std");
 const platform = @import("platform");
@@ -14,6 +15,8 @@ const icons = @import("publr_icons");
 const Theme = @import("theme.zig").Theme;
 const mark = @import("mark.zig");
 const ai_tools = @import("ai_tools.zig");
+const build_step = @import("welcome_build.zig");
+const terminals_module = @import("terminals.zig");
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 
@@ -46,9 +49,20 @@ pub const State = struct {
     cloud_problem: ?[]const u8,
     /// The AI tools, one row each.
     tools: []const ai_tools.Row = &.{},
-    /// What the person wants to build.
-    prompt: *ui.TextField,
-    /// The connected tools a prompt can be handed to, and the one chosen.
+    /// The terminals on this Mac, the one tools start in, and the one recommended.
+    terminals: []const terminals_module.Terminal = &.{},
+    terminal: terminals_module.Terminal = .terminal,
+    terminal_recommended: terminals_module.Terminal = .terminal,
+    /// The kinds of app to start with, the last one no app; empty while they load.
+    kinds: []const Kind = &.{},
+    kind: usize = 0,
+    /// Why the kinds did not load, or null.
+    kinds_problem: ?[]const u8 = null,
+    /// One field per input the picked kind asks, and the one typing goes to.
+    fields: []ui.TextField,
+    focus: usize = 0,
+    /// The connected tools a prompt can be handed to, and the one chosen; none connected:
+    /// built by hand.
     builders: []const ai_tools.Tool = &.{},
     builder: ?ai_tools.Tool = null,
     /// The project is being made, or null.
@@ -73,10 +87,91 @@ pub const Target = enum {
     tool_cursor,
     tool_vscode,
     tool_other,
-    prompt,
+    input_0,
+    input_1,
+    input_2,
+    input_3,
+    terminal_0,
+    terminal_1,
+    terminal_2,
+    terminal_3,
+    terminal_4,
+    kind_0,
+    kind_1,
+    kind_2,
+    kind_3,
+    kind_4,
+    kind_5,
 };
 
-fn toolTarget(tool: ai_tools.Tool) Target {
+/// A kind of app the step offers.
+pub const Kind = struct {
+    label: []const u8,
+    description: []const u8,
+    /// What it asks the person, Publr's words.
+    inputs: []const Input = &.{},
+    /// No app: nothing asked, nobody to build it; the project opens on its admin.
+    none: bool = false,
+};
+
+pub const Input = @import("sites.zig").Input;
+
+/// The most inputs a kind asks that the step shows.
+pub const inputs_max = 4;
+
+pub fn inputTarget(i: usize) Target {
+    std.debug.assert(i < inputs_max);
+    return @fromBackingInt(@intCast(@backingInt(Target.input_0) + i));
+}
+
+/// The input a target is, or null.
+pub fn inputOf(target: Target) ?usize {
+    const at = @backingInt(target);
+    const first = @backingInt(Target.input_0);
+    if (at < first or at >= first + inputs_max) return null;
+    return at - first;
+}
+
+/// The kind picked, or null while they load.
+pub fn picked(s: State) ?Kind {
+    if (s.kind >= s.kinds.len) return null;
+    return s.kinds[s.kind];
+}
+
+/// The picked kind asks the person something: it adds an app, and an AI tool is there to
+/// hand the answers to. Built by hand, or with no app, nothing is asked.
+pub fn asks(s: State) bool {
+    const kind = picked(s) orelse return false;
+    return !kind.none and s.builder != null;
+}
+
+/// Every input the picked kind requires has an answer, when it asks at all.
+fn answered(s: State) bool {
+    const kind = picked(s) orelse return false;
+    if (!asks(s)) return true;
+    for (kind.inputs[0..@min(kind.inputs.len, inputs_max)], 0..) |input, i| {
+        if (input.required and std.mem.trim(u8, s.fields[i].value(), " ").len == 0) return false;
+    }
+    return true;
+}
+
+/// The most kinds the step shows.
+pub const kinds_max = 6;
+
+pub fn kindTarget(i: usize) Target {
+    std.debug.assert(i < kinds_max);
+    return @fromBackingInt(@intCast(@backingInt(Target.kind_0) + i));
+}
+
+/// The kind a target picks, or null.
+pub fn kindOf(target: Target) ?usize {
+    const at = @backingInt(target);
+    const first = @backingInt(Target.kind_0);
+    if (at < first or at >= first + kinds_max) return null;
+    return at - first;
+}
+
+pub fn toolTarget(tool: ai_tools.Tool) Target {
     return switch (tool) {
         .claude => .tool_claude,
         .codex => .tool_codex,
@@ -162,10 +257,6 @@ const tile_height: f32 = 196;
 const tile_gap: f32 = 12;
 const field_height: f32 = 40;
 const tool_row_height: f32 = 68;
-const prompt_height: f32 = 48;
-const chooser_height: f32 = 30;
-/// "Prefer to set up yourself?", between Build and its link.
-const question_step: f32 = 22;
 /// Publr's mark, and the room under it.
 const mark_size: f32 = 40;
 const mark_step: f32 = mark_size + 20;
@@ -189,8 +280,8 @@ fn bodyHeight(s: State) f32 {
         .start => panelHeight(s) + 12 + button_height,
         .without_cloud => tile_height + 24 + button_height,
         .email => 22 + field_height + 32 + button_height,
-        .tools => toolsHeight(s) + 24 + button_height,
-        .build => prompt_height + 12 + chooser_height + 20 + button_height,
+        .tools => toolsHeight(s) + terminalStep(s) + 24 + button_height,
+        .build => build_step.height(s),
     };
 }
 
@@ -230,57 +321,6 @@ fn continueRect(s: State) ui.Rect {
     };
 }
 
-/// What the person wants to build: a tall field at the top of the step.
-fn promptRect(s: State) ui.Rect {
-    return .{
-        .x = left(s),
-        .y = bodyTop(s),
-        .w = width,
-        .h = prompt_height,
-    };
-}
-
-/// "Build with" and a pill per tool, under the field; a problem takes its place.
-fn chooserRect(s: State) ui.Rect {
-    const p = promptRect(s);
-    return .{
-        .x = p.x,
-        .y = p.y + p.h + 12,
-        .w = width,
-        .h = chooser_height,
-    };
-}
-
-const chooser_label_gap: f32 = 12;
-const pill_gap: f32 = 8;
-const pill_text: ui.TextStyle = .{
-    .size = 13,
-    .weight = 500,
-};
-
-fn chooserLabel() []const u8 {
-    return translated("Build with");
-}
-
-/// The i-th tool's pill, after "Build with" and the pills before it.
-fn chooserPill(s: State, u: *ui.Ui, i: usize) ?ui.Rect {
-    if (i >= s.builders.len) return null;
-    const row = chooserRect(s);
-    var x = row.x + u.measure(chooserLabel(), pill_text) + chooser_label_gap;
-    for (s.builders[0..i]) |tool| x += u.measure(tool.name(), pill_text) + 24 + pill_gap;
-    return .{
-        .x = x,
-        .y = row.y,
-        .w = u.measure(s.builders[i].name(), pill_text) + 24,
-        .h = chooser_height,
-    };
-}
-
-/// Build, the whole width, under the chooser.
-fn buildRect(s: State) ui.Rect {
-    return continueRect(s);
-}
-
 fn top(s: State) f32 {
     return @max(56, (s.window_height - head - bodyHeight(s) - 36) / 2);
 }
@@ -289,7 +329,7 @@ fn left(s: State) f32 {
     return (s.window_width - width) / 2;
 }
 
-fn bodyTop(s: State) f32 {
+pub fn bodyTop(s: State) f32 {
     return top(s) + head;
 }
 
@@ -370,13 +410,18 @@ fn linkRect(s: State, u: *ui.Ui) ui.Rect {
     const above = switch (s.step) {
         .start => localRect(s),
         .tools => continueRect(s),
-        .build => buildRect(s),
+        .build => ui.Rect{
+            .x = left(s),
+            .y = build_step.bottom(s),
+            .w = width,
+            .h = 0,
+        },
         else => backRect(s),
     };
     const w = u.measure(linkLabel(s), button_text);
     return .{
         .x = left(s) + (width - w) / 2,
-        .y = above.y + above.h + 18 + (if (s.step == .build) question_step + 10 else 0),
+        .y = above.y + above.h + 18,
         .w = w,
         .h = 18,
     };
@@ -389,8 +434,7 @@ pub fn ready(s: State) bool {
         .without_cloud => s.choice != null,
         .email => s.email.value().len > 0 and s.problem == null,
         .tools => true,
-        .build => s.building == null and s.builder != null and
-            std.mem.trim(u8, s.prompt.value(), " ").len > 0,
+        .build => s.building == null and answered(s),
     };
 }
 
@@ -409,14 +453,10 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
         .email => if (fieldRect(s).contains(x, y)) return .field,
         .tools => {
             for (s.tools, 0..) |tool, i| if (toolButton(s, u, i)) |b| if (b.contains(x, y)) return toolTarget(tool.tool);
+            for (0..s.terminals.len) |i| if (terminalPill(s, u, i).contains(x, y)) return terminalTarget(i);
             return if (continueRect(s).contains(x, y)) .confirm else .none;
         },
-        .build => {
-            if (s.building != null) return .none;
-            if (promptRect(s).contains(x, y)) return .prompt;
-            for (s.builders, 0..) |tool, i| if (chooserPill(s, u, i)) |p| if (p.contains(x, y)) return toolTarget(tool);
-            return if (buildRect(s).contains(x, y)) .confirm else .none;
-        },
+        .build => return build_step.hit(s, u, x, y),
     }
     if (backRect(s).contains(x, y)) return .back;
     if (confirmRect(s).contains(x, y)) return .confirm;
@@ -445,7 +485,7 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !voi
         .without_cloud => .{ translated("Without Publr Cloud"), translated("How should your projects' admin accounts be made?") },
         .email => .{ translated("One account for all projects"), translated("Every project you make gets an account with this email and opens with you signed in.") },
         .tools => .{ translated("Connect your AI tool"), translated("Publr works inside the AI tool you use. Connect it once, for every project.") },
-        .build => .{ translated("What do you want to build?"), translated("Describe it in a sentence. We\u{2019}ll make the project and start your AI tool on it.") },
+        .build => .{ translated("What are you making?"), translated("Pick where to start, then tell us about it. We\u{2019}ll make the project and start building.") },
     };
     const y = top(s) + mark_step;
     try u.text(.{
@@ -488,24 +528,10 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !voi
         },
         .tools => {
             try drawTools(u, s, t);
+            try drawTerminals(u, s, t);
             try primary(u, t, continueRect(s), translated("Continue"), s.hover == .confirm, true);
         },
-        .build => {
-            try drawBuild(u, s, t, window);
-            const label = s.building orelse translated("Build");
-            try primary(u, t, buildRect(s), label, s.hover == .confirm, ready(s));
-            const b = buildRect(s);
-            try u.text(.{
-                .x = left(s),
-                .y = b.y + b.h + 24,
-                .w = width,
-                .h = 18,
-            }, translated("Prefer to set up yourself?"), .{
-                .size = 13,
-                .color = t.text3,
-                .@"align" = .center,
-            });
-        },
+        .build => try build_step.draw(u, s, t, window),
     }
 
     const link = linkRect(s, u);
@@ -672,55 +698,6 @@ fn drawTools(u: *ui.Ui, s: State, t: *const Theme) !void {
     }
 }
 
-/// The prompt field, then "Build with" and the tools to choose from, or why Build failed.
-fn drawBuild(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !void {
-    try s.prompt.draw(u, promptRect(s), .{
-        .text = t.text,
-        .placeholder = t.text3,
-        .background = t.bg,
-        .border = t.input,
-        .focus = t.primary,
-        .selection = t.select,
-        .caret = t.text,
-        .size = 15,
-        .radius = 10,
-    }, s.building == null, translated("An online shop for my handmade candles\u{2026}"), window);
-
-    const row = chooserRect(s);
-    if (s.build_problem) |problem| {
-        return u.text(row, problem, .{
-            .size = 13,
-            .weight = 500,
-            .color = t.danger,
-        });
-    }
-    try u.text(.{
-        .x = row.x,
-        .y = row.y + 7,
-        .w = row.w,
-        .h = 16,
-    }, chooserLabel(), .{
-        .size = pill_text.size,
-        .weight = pill_text.weight,
-        .color = t.text2,
-    });
-    for (s.builders, 0..) |tool, i| {
-        const p = chooserPill(s, u, i) orelse continue;
-        const chosen = s.builder == tool;
-        try u.box(p, .{
-            .fill = if (chosen) t.text else if (s.hover == toolTarget(tool)) t.hover else t.bg,
-            .border = if (chosen) t.text else t.input,
-            .radius = chooser_height / 2,
-        });
-        try u.text(p, tool.name(), .{
-            .size = pill_text.size,
-            .weight = pill_text.weight,
-            .color = if (chosen) t.bg else t.text,
-            .@"align" = .center,
-        });
-    }
-}
-
 fn drawEmail(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !void {
     const f = fieldRect(s);
     try u.text(.{
@@ -861,4 +838,91 @@ fn drawBenefit(u: *ui.Ui, t: *const Theme, b: Benefit, x: f32, y: f32, w: f32) !
         .size = 13,
         .color = t.text2,
     });
+}
+
+// The terminal tools start in: a row under the tools, a pill per terminal on this Mac.
+
+const terminal_row_height: f32 = 32;
+
+/// The row's room under the tools: none when this Mac has only Terminal.
+fn terminalStep(s: State) f32 {
+    return if (s.terminals.len > 1) 20 + terminal_row_height else 0;
+}
+
+fn terminalRowY(s: State) f32 {
+    return bodyTop(s) + toolsHeight(s) + 20;
+}
+
+fn terminalLabel() []const u8 {
+    return translated("Terminal");
+}
+
+/// A terminal's words on its pill: its name, and Recommended on the one recommended.
+fn terminalPillText(s: State, i: usize, buf: []u8) []const u8 {
+    const t = s.terminals[i];
+    if (t != s.terminal_recommended) return t.name();
+    return std.fmt.bufPrint(buf, "{s} \u{00b7} {s}", .{ t.name(), translated("Recommended") }) catch t.name();
+}
+
+const terminal_pill_text: ui.TextStyle = .{
+    .size = 13,
+    .weight = 500,
+};
+
+fn terminalPill(s: State, u: *ui.Ui, i: usize) ui.Rect {
+    var buf: [96]u8 = undefined;
+    var x = left(s) + u.measure(terminalLabel(), terminal_pill_text) + 14;
+    for (0..i) |before| {
+        var other: [96]u8 = undefined;
+        x += u.measure(terminalPillText(s, before, &other), terminal_pill_text) + 26 + 6;
+    }
+    return .{
+        .x = x,
+        .y = terminalRowY(s),
+        .w = u.measure(terminalPillText(s, i, &buf), terminal_pill_text) + 26,
+        .h = terminal_row_height,
+    };
+}
+
+pub fn terminalTarget(i: usize) Target {
+    std.debug.assert(i < terminals_module.all.len);
+    return @enumFromInt(@intFromEnum(Target.terminal_0) + i);
+}
+
+/// The terminal a target picks, by its place in the list, or null.
+pub fn terminalOf(target: Target) ?usize {
+    const at = @intFromEnum(target);
+    const first = @intFromEnum(Target.terminal_0);
+    if (at < first or at >= first + terminals_module.all.len) return null;
+    return at - first;
+}
+
+fn drawTerminals(u: *ui.Ui, s: State, t: *const Theme) !void {
+    if (s.terminals.len <= 1) return;
+    try u.text(.{
+        .x = left(s),
+        .y = terminalRowY(s),
+        .w = 120,
+        .h = terminal_row_height,
+    }, terminalLabel(), .{
+        .size = 14,
+        .weight = 600,
+        .color = t.text,
+    });
+    for (s.terminals, 0..) |term, i| {
+        const p = terminalPill(s, u, i);
+        const chosen = term == s.terminal;
+        var buf: [96]u8 = undefined;
+        try u.box(p, .{
+            .fill = if (chosen) t.selected else if (s.hover == terminalTarget(i)) t.hover else t.bg,
+            .border = if (chosen) t.input else t.border,
+            .radius = terminal_row_height / 2,
+        });
+        try u.text(p, terminalPillText(s, i, &buf), .{
+            .size = terminal_pill_text.size,
+            .weight = terminal_pill_text.weight,
+            .color = if (chosen) t.text else t.text2,
+            .@"align" = .center,
+        });
+    }
 }
