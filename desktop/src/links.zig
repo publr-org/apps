@@ -1,0 +1,140 @@
+//! `publr://` links, which macOS hands to Desktop. One so far: the admin's Build page asking
+//! for an AI tool to start in a project on this Mac,
+//! `publr://build?site=<admin origin>&tool=<claude|codex|cursor>&prompt=<words>`.
+
+const std = @import("std");
+const ai_tools = @import("ai_tools.zig");
+
+/// The longest prompt a link may carry, decoded.
+pub const prompt_max = 64 * 1024;
+
+pub const Build = struct {
+    /// The admin's origin (`http://admin.localhost:8103`), without a path.
+    site: []const u8,
+    tool: ai_tools.Tool,
+    /// The person's words and Publr's instructions for the tool.
+    prompt: []const u8,
+};
+
+pub const Link = union(enum) {
+    build: Build,
+};
+
+/// The link `url`, its values decoded in `a`; null when it is not one Desktop takes.
+pub fn parse(a: std.mem.Allocator, url: []const u8) ?Link {
+    const rest = stripPrefix(url, "publr://") orelse return null;
+    const q = std.mem.indexOfScalar(u8, rest, '?') orelse return null;
+    const what = std.mem.trimEnd(u8, rest[0..q], "/");
+    if (!std.mem.eql(u8, what, "build")) return null;
+
+    var site: ?[]const u8 = null;
+    var tool: ?ai_tools.Tool = null;
+    var prompt: ?[]const u8 = null;
+    var it = std.mem.tokenizeScalar(u8, rest[q + 1 ..], '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const value = decoded(a, pair[eq + 1 ..]) orelse return null;
+        const key = pair[0..eq];
+        if (std.mem.eql(u8, key, "site")) site = value;
+        if (std.mem.eql(u8, key, "prompt")) prompt = value;
+        if (std.mem.eql(u8, key, "tool")) tool = toolNamed(value);
+    }
+    const origin = originOf(site orelse return null) orelse return null;
+    const words = std.mem.trim(u8, prompt orelse return null, " \t\r\n");
+    if (words.len == 0 or words.len > prompt_max) return null;
+    return .{
+        .build = .{
+            .site = origin,
+            .tool = tool orelse return null,
+            .prompt = words,
+        },
+    };
+}
+
+fn toolNamed(name: []const u8) ?ai_tools.Tool {
+    if (std.mem.eql(u8, name, "claude")) return .claude;
+    if (std.mem.eql(u8, name, "codex")) return .codex;
+    if (std.mem.eql(u8, name, "cursor")) return .cursor;
+    return null;
+}
+
+fn stripPrefix(text: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(text, prefix)) return null;
+    return text[prefix.len..];
+}
+
+/// `http(s)://host[:port]`, lowercase, any path cut; null when it is not one.
+pub fn originOf(address: []const u8) ?[]const u8 {
+    const scheme_end = std.mem.indexOf(u8, address, "://") orelse return null;
+    const scheme = address[0..scheme_end];
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+    const after = address[scheme_end + 3 ..];
+    const end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    if (end == 0) return null;
+    return address[0 .. scheme_end + 3 + end];
+}
+
+/// The host of an origin, without its port.
+pub fn hostOf(origin: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const end = std.mem.indexOfAny(u8, after, ":/") orelse after.len;
+    return after[0..end];
+}
+
+/// The port of an origin, its scheme's when none is written.
+pub fn portOf(origin: []const u8) u16 {
+    const after = if (std.mem.indexOf(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const end = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
+    if (std.mem.lastIndexOfScalar(u8, after[0..end], ':')) |c| return std.fmt.parseInt(u16, after[c + 1 .. end], 10) catch 0;
+    return if (std.ascii.startsWithIgnoreCase(origin, "https:")) 443 else 80;
+}
+
+/// A host of this Mac: `localhost`, `127.0.0.1`, or a name under `.localhost`.
+pub fn local(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or
+        std.ascii.endsWithIgnoreCase(host, ".localhost");
+}
+
+/// Percent-decoding, `+` as a space; null when it is not valid.
+fn decoded(a: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const out = a.alloc(u8, text.len) catch return null;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == '+') {
+            out[n] = ' ';
+        } else if (ch == '%') {
+            if (i + 2 >= text.len) return null;
+            out[n] = std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16) catch return null;
+            i += 2;
+        } else {
+            out[n] = ch;
+        }
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test "a Build link" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const link = parse(arena.allocator(), "publr://build?site=http%3A%2F%2Fadmin.localhost%3A8103&tool=claude&prompt=make+a+shop%20for+%C5%BC").?;
+    try std.testing.expectEqualStrings("http://admin.localhost:8103", link.build.site);
+    try std.testing.expectEqual(ai_tools.Tool.claude, link.build.tool);
+    try std.testing.expectEqualStrings("make a shop for \u{17C}", link.build.prompt);
+    try std.testing.expectEqual(@as(u16, 8103), portOf(link.build.site));
+    try std.testing.expect(local(hostOf(link.build.site)));
+}
+
+test "links Desktop does not take" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(parse(a, "publr://build?site=http://x&tool=vim&prompt=hi") == null);
+    try std.testing.expect(parse(a, "publr://build?site=file:///etc&tool=claude&prompt=hi") == null);
+    try std.testing.expect(parse(a, "publr://build?site=http://x&tool=claude&prompt=%20") == null);
+    try std.testing.expect(parse(a, "publr://build?site=http://x&tool=claude&prompt=%2") == null);
+    try std.testing.expect(parse(a, "publr://other?site=http://x&tool=claude&prompt=hi") == null);
+    try std.testing.expect(parse(a, "https://build?site=http://x&tool=claude&prompt=hi") == null);
+}

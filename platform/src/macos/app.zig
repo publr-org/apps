@@ -618,6 +618,7 @@ pub fn init(app_name: [:0]const u8) void {
     const AppDelegate = objc.makeClass("NSObject", "NativeAppDelegate", &.{
         .{ "applicationShouldTerminateAfterLastWindowClosed:", @ptrCast(&yes1), "c@:@" },
         .{ "applicationWillTerminate:", @ptrCast(&onWillTerminate), "v@:@" },
+        .{ "application:openURLs:", @ptrCast(&onOpenUrls), "v@:@@" },
         .{ "nativeAppearanceChanged:", @ptrCast(&onAppearanceChanged), "v@:@" },
     });
     classes.app_delegate_instance = objc.msg(AppDelegate, "new");
@@ -685,6 +686,40 @@ pub fn onQuit(handler: *const fn () void) void {
 
 fn onWillTerminate(_: id, _: SEL, _: id) callconv(.c) void {
     if (quit_handler) |handler| handler();
+}
+
+var open_url_handler: ?*const fn (url: []const u8) void = null;
+/// Links that came before a handler was set (the one that launched the app), kept until it is.
+var early_urls: [4]?[]u8 = @splat(null);
+
+/// Called with each link of a scheme the app's bundle claims (`url_schemes`), on the main
+/// thread: the one that launched the app, and each opened while it runs.
+pub fn onOpenUrl(handler: *const fn (url: []const u8) void) void {
+    open_url_handler = handler;
+    for (&early_urls) |*kept| if (kept.*) |url| {
+        kept.* = null;
+        handler(url);
+        std.heap.page_allocator.free(url);
+    };
+}
+
+fn onOpenUrls(_: id, _: SEL, _: id, urls: id) callconv(.c) void {
+    const count = objc.send(*const fn (id, SEL) callconv(.c) usize)(urls, objc.sel("count"));
+    for (0..count) |i| {
+        const url = objc.send(*const fn (id, SEL, usize) callconv(.c) id)(urls, objc.sel("objectAtIndex:"), i);
+        const text_id = objc.msg(url, "absoluteString");
+        if (text_id == null) continue;
+        const utf8: ?[*:0]const u8 = @ptrCast(objc.msg(text_id, "UTF8String"));
+        const text = std.mem.span(utf8 orelse continue);
+        if (open_url_handler) |handler| {
+            handler(text);
+            continue;
+        }
+        for (&early_urls) |*kept| if (kept.* == null) {
+            kept.* = std.heap.page_allocator.dupe(u8, text) catch null;
+            break;
+        };
+    }
 }
 
 /// An item of an app menu (`setMenu`).

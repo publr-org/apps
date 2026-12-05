@@ -3,10 +3,10 @@
 //! Publr without Cloud under it. Without Cloud, two ways side by side: each project's admin
 //! account made by hand, or one account for all projects; that one asks for its email on a
 //! step of its own. Then the AI tools on this Mac, each connected with one click. Last, what
-//! the person is making: a kind of app (Publr's presets, Website first, or no app at all),
-//! a few words about it if they like, and who builds it: a connected tool, or they by hand.
-//! Build makes the project; the tool gets the preset's first message, by hand opens it here.
-//! "Take me to dashboard" skips it. Layout and hit testing together.
+//! the person is making: a kind of app (Publr's presets, Website first, or no app at all).
+//! Create project makes and starts it, then opens its admin in the browser on Build with the
+//! kind in its box, where the person says what to build. "Take me to dashboard" skips it.
+//! Layout and hit testing together.
 
 const std = @import("std");
 const platform = @import("platform");
@@ -25,7 +25,7 @@ pub const Step = enum {
     without_cloud,
     email,
     tools,
-    /// What the person wants to build, handed to an AI tool in a new project.
+    /// What the person is making: the kind a new project starts from.
     build,
 };
 
@@ -58,13 +58,6 @@ pub const State = struct {
     kind: usize = 0,
     /// Why the kinds did not load, or null.
     kinds_problem: ?[]const u8 = null,
-    /// One field per input the picked kind asks, and the one typing goes to.
-    fields: []ui.TextField,
-    focus: usize = 0,
-    /// The connected tools a prompt can be handed to, and the one chosen; none connected:
-    /// built by hand.
-    builders: []const ai_tools.Tool = &.{},
-    builder: ?ai_tools.Tool = null,
     /// The project is being made, or null.
     building: ?[]const u8 = null,
     /// Why the last Build did not work, or null.
@@ -87,10 +80,6 @@ pub const Target = enum {
     tool_cursor,
     tool_vscode,
     tool_other,
-    input_0,
-    input_1,
-    input_2,
-    input_3,
     terminal_0,
     terminal_1,
     terminal_2,
@@ -108,51 +97,14 @@ pub const Target = enum {
 pub const Kind = struct {
     label: []const u8,
     description: []const u8,
-    /// What it asks the person, Publr's words.
-    inputs: []const Input = &.{},
-    /// No app: nothing asked, nobody to build it; the project opens on its admin.
+    /// No app: the project opens on its admin, not on Build.
     none: bool = false,
 };
-
-pub const Input = @import("sites.zig").Input;
-
-/// The most inputs a kind asks that the step shows.
-pub const inputs_max = 4;
-
-pub fn inputTarget(i: usize) Target {
-    std.debug.assert(i < inputs_max);
-    return @fromBackingInt(@intCast(@backingInt(Target.input_0) + i));
-}
-
-/// The input a target is, or null.
-pub fn inputOf(target: Target) ?usize {
-    const at = @backingInt(target);
-    const first = @backingInt(Target.input_0);
-    if (at < first or at >= first + inputs_max) return null;
-    return at - first;
-}
 
 /// The kind picked, or null while they load.
 pub fn picked(s: State) ?Kind {
     if (s.kind >= s.kinds.len) return null;
     return s.kinds[s.kind];
-}
-
-/// The picked kind asks the person something: it adds an app, and an AI tool is there to
-/// hand the answers to. Built by hand, or with no app, nothing is asked.
-pub fn asks(s: State) bool {
-    const kind = picked(s) orelse return false;
-    return !kind.none and s.builder != null;
-}
-
-/// Every input the picked kind requires has an answer, when it asks at all.
-fn answered(s: State) bool {
-    const kind = picked(s) orelse return false;
-    if (!asks(s)) return true;
-    for (kind.inputs[0..@min(kind.inputs.len, inputs_max)], 0..) |input, i| {
-        if (input.required and std.mem.trim(u8, s.fields[i].value(), " ").len == 0) return false;
-    }
-    return true;
 }
 
 /// The most kinds the step shows.
@@ -434,7 +386,7 @@ pub fn ready(s: State) bool {
         .without_cloud => s.choice != null,
         .email => s.email.value().len > 0 and s.problem == null,
         .tools => true,
-        .build => s.building == null and answered(s),
+        .build => s.building == null and picked(s) != null,
     };
 }
 
@@ -485,7 +437,7 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme, window: *platform.Window) !voi
         .without_cloud => .{ translated("Without Publr Cloud"), translated("How should your projects' admin accounts be made?") },
         .email => .{ translated("One account for all projects"), translated("Every project you make gets an account with this email and opens with you signed in.") },
         .tools => .{ translated("Connect your AI tool"), translated("Publr works inside the AI tool you use. Connect it once, for every project.") },
-        .build => .{ translated("What are you making?"), translated("Pick where to start, then tell us about it. We\u{2019}ll make the project and start building.") },
+        .build => .{ translated("What are you making?"), translated("Pick where to start. We\u{2019}ll make the project and open it on Build in your browser.") },
     };
     const y = top(s) + mark_step;
     try u.text(.{

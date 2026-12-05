@@ -295,6 +295,11 @@ pub fn onQuit(handler: *const fn () void) void {
     _ = handler;
 }
 
+/// A page has no URL schemes of its own: no link is ever handed to it.
+pub fn onOpenUrl(handler: *const fn (url: []const u8) void) void {
+    _ = handler;
+}
+
 pub fn onMenu(ctx: ?*anyopaque, handler: *const fn (ctx: ?*anyopaque, tag: u32) void) void {
     menu_ctx = ctx;
     menu_handler = handler;
