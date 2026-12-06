@@ -241,7 +241,12 @@ pub const Tools = struct {
         };
         const path = std.fs.path.join(a, &.{ self.home, file }) catch return false;
         const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(64 << 20)) catch return false;
-        if (tool == .codex) return std.mem.indexOf(u8, text, "[mcp_servers.publr]") != null;
+        if (tool == .codex) {
+            const at = std.mem.indexOf(u8, text, "[mcp_servers.publr]") orelse return false;
+            const rest = text[at..];
+            const end = std.mem.indexOfPos(u8, rest, 1, "\n[") orelse rest.len;
+            return self.namesOurs(rest[0..end]);
+        }
         const key = if (tool == .vscode) "servers" else "mcpServers";
         // VS Code's file may hold comments, which JSON does not: its name is enough there.
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch {
@@ -249,7 +254,32 @@ pub const Tools = struct {
         };
         if (parsed != .object) return false;
         const servers = parsed.object.get(key) orelse return false;
-        return servers == .object and servers.object.get("publr") != null;
+        if (servers != .object) return false;
+        const entry = servers.object.get("publr") orelse return false;
+        if (entry != .object) return false;
+        const command = entry.object.get("command") orelse return false;
+        return command == .string and self.isOurs(command.string);
+    }
+
+    /// Whether `command` runs the `publr` Desktop carries: that file, or the link on the PATH
+    /// to it. An entry left by another install (an older Desktop, the command installed on
+    /// its own) is not connected: Connect points it here.
+    fn isOurs(self: *Tools, command: []const u8) bool {
+        if (std.mem.eql(u8, command, self.publr)) return true;
+        var pb: [1024]u8 = undefined;
+        const linked = std.fmt.bufPrint(&pb, "{s}/.local/bin/publr", .{self.home}) catch return false;
+        if (!std.mem.eql(u8, command, linked)) return false;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const length = std.Io.Dir.cwd().readLink(self.io, linked, &buffer) catch return false;
+        return std.mem.eql(u8, buffer[0..length], self.publr);
+    }
+
+    /// Whether a Codex entry's lines name the `publr` Desktop carries.
+    fn namesOurs(self: *Tools, lines: []const u8) bool {
+        const at = std.mem.indexOf(u8, lines, "command") orelse return false;
+        const open = std.mem.indexOfScalarPos(u8, lines, at, '"') orelse return false;
+        const close = std.mem.indexOfScalarPos(u8, lines, open + 1, '"') orelse return false;
+        return self.isOurs(lines[open + 1 .. close]);
     }
 
     /// The person's login shell asked where each command is, as Terminal finds it.
