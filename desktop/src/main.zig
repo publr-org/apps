@@ -312,7 +312,8 @@ pub fn main(init: std.process.Init) !void {
         .env = env,
         .command_path = sites_module.commandPath(gpa, io, env),
     };
-    support_dir = try std.fs.path.join(gpa, &.{ home_dir, "Library/Application Support/Publr Desktop" });
+    // `DESKTOP_SUPPORT_DIR`: another folder (a Desktop started fresh beside the usual one).
+    support_dir = if (env.get("DESKTOP_SUPPORT_DIR")) |given| try gpa.dupe(u8, given) else try std.fs.path.join(gpa, &.{ home_dir, "Library/Application Support/Publr Desktop" });
     Io.Dir.cwd().createDirPath(io, support_dir) catch {};
     loadAppLanguage();
     loadTerminal();
@@ -352,6 +353,7 @@ pub fn main(init: std.process.Init) !void {
     address_field = .init(gpa);
     server_field = .init(gpa);
     admin_field = .init(gpa);
+    if (env.get("DESKTOP_SUPPORT_DIR") != null) @import("cloud.zig").keychain_service = "app.publr.desktop.own";
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
     var servers_path: [1024]u8 = undefined;

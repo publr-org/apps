@@ -13,7 +13,8 @@ const translated = i18n.translated;
 
 // The first-party client id Publr Cloud signs this app in as.
 const client_id = "publr-studio";
-const keychain_service = "app.publr.desktop";
+/// Another for a Desktop with its own folder (`DESKTOP_SUPPORT_DIR`): signed in on its own.
+pub var keychain_service: []const u8 = "app.publr.desktop";
 
 pub const Project = struct {
     name: []const u8,
