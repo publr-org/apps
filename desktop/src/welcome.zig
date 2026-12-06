@@ -41,6 +41,8 @@ pub const State = struct {
     choice: ?Choice,
     /// The one account's email, asked on its own step.
     email: *ui.TextField,
+    /// The new project's name, asked with what it is (empty: the kind's).
+    project_name: *ui.TextField,
     /// What is wrong with the email, or null.
     problem: ?[]const u8,
     /// The browser is asking the person to allow Desktop on Publr Cloud.

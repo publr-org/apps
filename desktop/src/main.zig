@@ -272,6 +272,8 @@ var new_suffix: [6]u8 = undefined;
 var sheet_focus: usize = 0;
 /// A new site's first admin (an email), and Settings' admin for new sites.
 var admin_field: ui.TextField = undefined;
+/// The welcome's project name (empty: the kind's).
+var project_field: ui.TextField = undefined;
 /// The admin set for new sites, read when a sheet opens that asks for one.
 var saved_admin: []u8 = "";
 
@@ -353,6 +355,7 @@ pub fn main(init: std.process.Init) !void {
     address_field = .init(gpa);
     server_field = .init(gpa);
     admin_field = .init(gpa);
+    project_field = .init(gpa);
     if (env.get("DESKTOP_SUPPORT_DIR") != null) @import("cloud.zig").keychain_service = "app.publr.desktop.own";
     cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
@@ -2529,6 +2532,7 @@ fn welcomeState() welcome.State {
         .step = welcome_step,
         .choice = welcome_choice,
         .email = &admin_field,
+        .project_name = &project_field,
         .problem = adminProblem(admin_field.value()),
         .tools = tools.rows(&tool_rows),
         .terminals = terminal_found,
@@ -2546,7 +2550,8 @@ fn welcomeState() welcome.State {
 }
 
 fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
-    const typing = welcome_step == .email;
+    const typing = welcome_step == .email or (welcome_step == .build and building == null);
+    const field = if (welcome_step == .build) &project_field else &admin_field;
     switch (event) {
         .mouse_move => |m| {
             const h = welcome.hit(welcomeState(), u, m.x, m.y);
@@ -2594,9 +2599,9 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
                 .tools => closeSheet(),
                 .build => if (building == null) closeSheet(),
             },
-            else => if (typing and admin_field.handle(event)) redrawAll(),
+            else => if (typing and field.handle(event)) redrawAll(),
         },
-        .text => if (typing and admin_field.handle(event)) redrawAll(),
+        .text => if (typing and field.handle(event)) redrawAll(),
         else => {},
     }
 }
@@ -2607,7 +2612,8 @@ fn showWelcomeStep(step: welcome.Step) void {
     welcome_step = step;
     welcome_hover = .none;
     if (step == .build) loadKinds();
-    window.setTextInput(step == .email);
+    // The email and the project's name take typing.
+    window.setTextInput(step == .email or step == .build);
     redrawAll();
 }
 
@@ -2630,7 +2636,7 @@ fn nextWelcome() void {
     }
 }
 
-/// Create project: a project named after the kind, made where new projects go (on Cloud when
+/// Create project: a project named as the person said (else after the kind), made where new projects go (on Cloud when
 /// signed in, else in the default folder on this Mac) and started; then its admin opens in
 /// the browser on Build with the kind in its box (no app: on the admin).
 fn startBuild() void {
@@ -2651,11 +2657,11 @@ fn startBuild() void {
         build_path = gpa.dupe(u8, path) catch "";
         building = translated("Making the project\u{2026}");
         redrawAll();
-        cloud.createProject(cloud.spaces[targetSpace()].slug, if (kind.none) translated("My project") else kind.label, "", &new_suffix, cloudBuildMade);
+        cloud.createProject(cloud.spaces[targetSpace()].slug, projectLabel(kind), "", &new_suffix, cloudBuildMade);
         return;
     }
     var buf: [64]u8 = undefined;
-    const name = buildName(if (kind.none) "my-project" else kind.label, &buf) orelse {
+    const name = buildName(projectLabel(kind), &buf) orelse {
         build_problem = translated("Couldn\u{2019}t find a free name for the project.");
         return redrawAll();
     };
@@ -2715,6 +2721,13 @@ fn cloudBuildMade(made: @import("cloud.zig").Made) void {
 
 /// A free site name from the kind's label ("Online store": `online-store`), then -2 to -9
 /// when taken; "my-project" when it has nothing to use.
+/// The new project's name as the person typed it, else the kind's (or "My project").
+fn projectLabel(kind: welcome.Kind) []const u8 {
+    const typed = std.mem.trim(u8, project_field.value(), " ");
+    if (typed.len > 0) return typed;
+    return if (kind.none) translated("My project") else kind.label;
+}
+
 fn buildName(label: []const u8, buf: []u8) ?[]const u8 {
     var words: [41]u8 = undefined;
     const base = slugify(&words, label);
