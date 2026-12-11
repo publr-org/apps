@@ -470,8 +470,6 @@ pub fn main(init: std.process.Init) !void {
         openSettings();
         settings_advanced = std.mem.endsWith(u8, v, "-advanced");
     };
-    // `--open <folder>` (`publr desktop <name>`): that site's tab.
-    if (openArg(init)) |folder| if (sites.atFolder(folder)) |s| openLocal(s.name);
     // `DESKTOP_OPEN_LIVE=<address>`: a project elsewhere opened, as a Cloud project is (tests).
     // A self-hosted site among Desktop's opens as its own (`servers`).
     if (env.get("DESKTOP_OPEN_LIVE")) |live| {
@@ -495,15 +493,6 @@ pub fn main(init: std.process.Init) !void {
     platform.onOpenUrl(onOpenUrl);
     if (self_test) std.debug.print("desktop: window {d}, {d} sites, {d} tabs\n", .{ window.number(), sites.list.items.len, tabs.items.len });
     platform.run();
-}
-
-/// The folder after `--open` among Desktop's arguments, or null.
-fn openArg(init: std.process.Init) ?[]const u8 {
-    const args = init.minimal.args.toSlice(init.arena.allocator()) catch return null;
-    for (args, 0..) |arg, i| {
-        if (std.mem.eql(u8, arg, "--open") and i + 1 < args.len) return args[i + 1];
-    }
-    return null;
 }
 
 fn themeFor(a: platform.Appearance) *const themes.Theme {
@@ -4364,7 +4353,8 @@ fn onMenu(_: ?*anyopaque, tag: u32) void {
 /// admin's Build page asking for an AI tool on the project whose admin is `site`: started in
 /// the project's folder, in the terminal the person chose (Cursor in its own window), with the
 /// prompt as its first message. A project not on this Mac (on Cloud only) cannot be worked on
-/// here: Desktop comes forward and says so.
+/// here: Desktop comes forward and says so. `publr://open?folder=…` is the command opening a
+/// site's tab (`publr desktop`, `open`, `new`).
 fn onOpenUrl(url: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -4374,7 +4364,89 @@ fn onOpenUrl(url: []const u8) void {
     };
     switch (link) {
         .build => |b| buildLink(b),
+        .open => |o| openLink(o),
     }
+}
+
+/// The site's tab, Desktop forward. A stopped site starts as its tab opens; one the command
+/// is starting (`starting`) shows Starting… until it answers, and is not started twice.
+fn openLink(o: links.Open) void {
+    refreshSites();
+    platform.activate();
+    const s = sites.atFolder(o.folder) orelse return showNotice(
+        translated("No site on this Mac in this folder"),
+        filled(frame_arena.allocator(), translated("{folder} is not a site Publr lists, so it has no tab to open."), .{
+            .folder = o.folder,
+        }) catch "",
+    );
+    if (o.starting and !s.running) waitForStart(s.name);
+    openLocal(s.name);
+}
+
+/// The longest the tab of a site the command is starting says Starting…: the command may be
+/// fetching its release first.
+const start_wait_max_ms = 10 * 60 * 1000;
+
+/// `name`, which the command is starting, shown as starting until its server answers (or the
+/// wait runs out), then its tab and card read again.
+fn waitForStart(name: []const u8) void {
+    if (starting.contains(name)) return;
+    const owned = gpa.dupe(u8, name) catch return;
+    starting.put(gpa, owned, false) catch return gpa.free(owned);
+    const job = gpa.create(StartWait) catch {
+        _ = starting.remove(owned);
+        return gpa.free(owned);
+    };
+    job.* = .{
+        .name = owned,
+    };
+    platform.spawn(StartWait.run, .{job}) catch {
+        _ = starting.remove(owned);
+        gpa.free(owned);
+        gpa.destroy(job);
+    };
+}
+
+const StartWait = struct {
+    /// The key in `starting`, freed as it is taken out.
+    name: []const u8,
+
+    fn run(self: *StartWait) void {
+        const step_ms = 500;
+        var waited: u32 = 0;
+        while (waited < start_wait_max_ms and !sites.isUp(self.name)) : (waited += step_ms) {
+            std.Io.sleep(io, .fromMilliseconds(step_ms), .awake) catch break;
+        }
+        platform.runOnMain(self, finished);
+    }
+
+    fn finished(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *StartWait = @ptrCast(@alignCast(ctx));
+        const kept_stopped = starting.get(self.name) orelse false;
+        _ = starting.remove(self.name);
+        // Keep stopped was asked while the command started it: stopped now that it is up.
+        if (kept_stopped) stopInBackground(self.name);
+        refreshSites();
+        if (!kept_stopped) {
+            for (tabs.items) |t| if (std.mem.eql(u8, t.project.folder, self.name)) takeAppThumbs(t.project.folder, t.project.apps);
+        }
+        gpa.free(self.name);
+        gpa.destroy(self);
+        redrawAll();
+    }
+};
+
+/// `name`'s server stopped off the main thread, its card read again after.
+fn stopInBackground(name: []const u8) void {
+    const job = gpa.create(BackgroundStart) catch return;
+    job.* = .{
+        .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
+        .stop = true,
+    };
+    platform.spawn(BackgroundStart.run, .{job}) catch {
+        gpa.free(job.name);
+        gpa.destroy(job);
+    };
 }
 
 fn buildLink(b: links.Build) void {

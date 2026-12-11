@@ -1,6 +1,9 @@
-//! `publr://` links, which macOS hands to Desktop. One so far: the admin's Build page asking
-//! for an AI tool to start in a project on this Mac,
-//! `publr://build?site=<admin origin>&tool=<claude|codex|cursor>&prompt=<words>`.
+//! `publr://` links, which macOS hands to Desktop, whether it runs or not:
+//! - the admin's Build page asking for an AI tool to start in a project on this Mac,
+//!   `publr://build?site=<admin origin>&tool=<claude|codex|cursor>&prompt=<words>`;
+//! - the command (`publr desktop`, `open`, `new`) opening a site's tab,
+//!   `publr://open?folder=<absolute path>[&starting=1]`, `starting` when the command is
+//!   starting the site itself.
 
 const std = @import("std");
 const ai_tools = @import("ai_tools.zig");
@@ -16,8 +19,17 @@ pub const Build = struct {
     prompt: []const u8,
 };
 
+pub const Open = struct {
+    /// The site's folder on this Mac, absolute, without a trailing `/`.
+    folder: []const u8,
+    /// The command is starting the site (`publr new`): its tab waits for it, Desktop does
+    /// not start it as well.
+    starting: bool,
+};
+
 pub const Link = union(enum) {
     build: Build,
+    open: Open,
 };
 
 /// The link `url`, its values decoded in `a`; null when it is not one Desktop takes.
@@ -25,6 +37,7 @@ pub fn parse(a: std.mem.Allocator, url: []const u8) ?Link {
     const rest = stripPrefix(url, "publr://") orelse return null;
     const q = std.mem.indexOfScalar(u8, rest, '?') orelse return null;
     const what = std.mem.trimEnd(u8, rest[0..q], "/");
+    if (std.mem.eql(u8, what, "open")) return parseOpen(a, rest[q + 1 ..]);
     if (!std.mem.eql(u8, what, "build")) return null;
 
     var site: ?[]const u8 = null;
@@ -47,6 +60,27 @@ pub fn parse(a: std.mem.Allocator, url: []const u8) ?Link {
             .site = origin,
             .tool = tool orelse return null,
             .prompt = words,
+        },
+    };
+}
+
+fn parseOpen(a: std.mem.Allocator, query: []const u8) ?Link {
+    var folder: ?[]const u8 = null;
+    var starting = false;
+    var it = std.mem.tokenizeScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const value = decoded(a, pair[eq + 1 ..]) orelse return null;
+        const key = pair[0..eq];
+        if (std.mem.eql(u8, key, "folder")) folder = value;
+        if (std.mem.eql(u8, key, "starting")) starting = std.mem.eql(u8, value, "1");
+    }
+    const path = folder orelse return null;
+    if (path.len < 2 or path[0] != '/' or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    return .{
+        .open = .{
+            .folder = std.mem.trimEnd(u8, path, "/"),
+            .starting = starting,
         },
     };
 }
@@ -129,6 +163,21 @@ test "a Build link" {
     try std.testing.expect(!adminOf("shop.localhost", "admin.shop-2.localhost"));
     try std.testing.expect(!adminOf("shop.localhost:8103", "admin.shop.localhost"));
     try std.testing.expect(local(hostOf(link.build.site)));
+}
+
+test "an Open link" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = parse(a, "publr://open?folder=%2FUsers%2Fme%2FPublr%2Fbakery%2F").?;
+    try std.testing.expectEqualStrings("/Users/me/Publr/bakery", plain.open.folder);
+    try std.testing.expect(!plain.open.starting);
+    const made = parse(a, "publr://open?folder=/Users/me/My+Sites/shop&starting=1").?;
+    try std.testing.expectEqualStrings("/Users/me/My Sites/shop", made.open.folder);
+    try std.testing.expect(made.open.starting);
+    try std.testing.expect(parse(a, "publr://open?folder=bakery") == null);
+    try std.testing.expect(parse(a, "publr://open?folder=%2F") == null);
+    try std.testing.expect(parse(a, "publr://open?starting=1") == null);
 }
 
 test "links Desktop does not take" {

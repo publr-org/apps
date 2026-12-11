@@ -900,6 +900,12 @@ msgstr "Pracuj nad nim"
 msgid "This folder is a copy of {address}. Work here; when a change is ready, `publr push` sends it to the site as a branch for review."
 msgstr "Ten folder to kopia {address}. Pracuj tutaj; gdy zmiana będzie gotowa, `publr push` wyśle ją do strony jako gałąź do przeglądu."
 
+msgid "No site on this Mac in this folder"
+msgstr "W tym folderze nie ma strony na tym Macu"
+
+msgid "{folder} is not a site Publr lists, so it has no tab to open."
+msgstr "{folder} nie jest stroną z listy Publr, więc nie ma karty do otwarcia."
+
 msgid "Updating from the site…"
 msgstr "Aktualizowanie ze strony…"
 

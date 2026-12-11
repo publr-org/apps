@@ -33,7 +33,7 @@ admins through the same core; the first run takes over `~/publr-sites` as the co
 It carries the command beside its executable (`Contents/MacOS/publr`, `zig-out/bin/publr`)
 and runs it for sync and deploy (`pull`, `push`, `login --sign-on`, `pack`); `$DESKTOP_PUBLR`
 or the PATH's `publr` when that is missing. `$PUBLR_CONFIG` points at another config (tests).
-`--open <folder>` opens that site's tab (`publr desktop <name>`). Settings: the default folder,
+`publr://open?folder=<folder>` opens that site's tab (`publr desktop`, `open`, `new`). Settings: the default folder,
 other folders, the default account email and the AI tools (Claude Code, Codex, Cursor) with
 Publr added to them by `publr setup <tool>` (`src/ai_tools.zig`), also the welcome's last
 step. Each start puts the command it carries on

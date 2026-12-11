@@ -353,6 +353,16 @@ pub const Sites = struct {
         for (self.started.items) |name| self.stop(name);
     }
 
+    /// Whether `name`'s server answers now. Reads the list from disk, not `list`: call it off
+    /// the main thread.
+    pub fn isUp(self: *Sites, name: []const u8) bool {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const config = core.Config.load(self.io, arena.allocator(), self.env) catch return false;
+        const site = locate(&config, name) catch return false;
+        return core.server.running(self.io, site);
+    }
+
     pub fn stop(self: *Sites, name: []const u8) void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
