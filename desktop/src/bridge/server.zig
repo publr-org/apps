@@ -208,6 +208,11 @@ const Bridge = struct {
         try shell_env.put("PUBLR_TERMINAL", "ghostty-web");
         try shell_env.put("PUBLR_USER_ZDOTDIR", env.get("ZDOTDIR") orelse home);
         try shell_env.put("ZDOTDIR", zdotdir);
+        // Agents in this terminal run the publr command Desktop ships, the one its sites expect
+        // (beside Desktop's own binary in the app), ahead of any other on the PATH.
+        const exe = try std.process.executablePathAlloc(io, gpa);
+        defer gpa.free(exe);
+        try shell_env.put("PUBLR_COMMAND_DIR", std.fs.path.dirname(exe) orelse "");
 
         var wake: [2]c.fd_t = undefined;
         if (c.pipe(&wake) != 0) return error.NoPipe;

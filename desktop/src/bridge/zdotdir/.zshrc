@@ -1,5 +1,8 @@
 [[ -f "$PUBLR_USER_ZDOTDIR/.zshrc" ]] && source "$PUBLR_USER_ZDOTDIR/.zshrc"
 
+# The publr command Desktop ships comes first, whatever the person's own setup put on the PATH.
+[[ -n "$PUBLR_COMMAND_DIR" && -x "$PUBLR_COMMAND_DIR/publr" ]] && path=("$PUBLR_COMMAND_DIR" $path)
+
 # FinalTerm / OSC 133 semantic prompt marks (the same ones Ghostty, iTerm2 and
 # VS Code use): C = a command started, D;<status> = it finished. Publr Desktop's
 # terminal bridge turns these into the "busy" signal that drives the page takeover.
