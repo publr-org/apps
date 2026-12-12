@@ -702,8 +702,26 @@ msgstr "Edytuj"
 msgid "{reason}. Desktop backs it up, moves it to Publr {version}, the release Cloud runs, and starts it again."
 msgstr "{reason}. Desktop zrobi kopię zapasową, przeniesie go na Publr {version}, wersję, na której działa Cloud, i uruchomi go ponownie."
 
-msgid "It runs {runs}. Desktop backs it up, moves it to Publr {version}, the release Cloud runs, and starts it again."
-msgstr "Działa na: {runs}. Desktop zrobi kopię zapasową, przeniesie go na Publr {version}, wersję, na której działa Cloud, i uruchomi go ponownie."
+msgid "It runs {runs}. Desktop backs it up, moves it to Publr {version} and starts it again."
+msgstr "Działa na: {runs}. Desktop zrobi kopię zapasową, przeniesie go na Publr {version} i uruchomi go ponownie."
+
+msgid "Tried on a copy, these would stop working:"
+msgstr "Sprawdzone na kopii. Te części przestałyby działać:"
+
+msgid "Your project is unchanged. Give the prompt to the agent that builds it, then update again."
+msgstr "Twój projekt się nie zmienił. Przekaż polecenie agentowi, który go buduje, i zaktualizuj ponownie."
+
+msgid "Update anyway"
+msgstr "Zaktualizuj mimo to"
+
+msgid "Copy prompt"
+msgstr "Kopiuj polecenie"
+
+msgid "Some plugins or pages would stop working on the new Publr, so the project stays on its release. Update it by hand to see which."
+msgstr "Niektóre wtyczki lub strony przestałyby działać na nowym Publr, więc projekt zostaje na swojej wersji. Zaktualizuj go ręcznie, aby zobaczyć które."
+
+msgid "The new Publr couldn’t check a copy of this project. Nothing was changed."
+msgstr "Nowy Publr nie mógł sprawdzić kopii tego projektu. Nic się nie zmieniło."
 
 msgid "a development build"
 msgstr "wersji deweloperskiej"

@@ -415,16 +415,34 @@ pub const Sites = struct {
         return core.upgrade.plan(config, try locate(config, name));
     }
 
-    /// `name` moved to Cloud's release (`publr upgrade`); `accept_left_out` when the person
-    /// agreed to what the plan keeps aside. Call it off the main thread.
-    pub fn upgrade(self: *Sites, name: []const u8, accept_left_out: bool) !void {
+    /// What the release `plan` moves `name` to says of a copy of it, in `a`: every plugin
+    /// started, every page built. Null for a release from before releases had a check, and for
+    /// a site whose database is repaired first. Call it off the main thread.
+    pub fn checkUpgrade(self: *Sites, a: std.mem.Allocator, name: []const u8, plan: core.upgrade.Plan) !?core.site_check.Report {
+        if (plan.repair or !plan.needed()) return null;
+        const config = try a.create(core.Config);
+        config.* = try core.Config.load(self.io, a, self.env);
+        return core.site_check.run(config, try locate(config, name), plan.to, .{});
+    }
+
+    pub const UpgradeOptions = struct {
+        /// The person agreed to what the plan keeps aside.
+        accept_left_out: bool = false,
+        /// The person saw what would stop working and moves all the same.
+        anyway: bool = false,
+    };
+
+    /// `name` moved to the newest release its host runs (`publr upgrade`). Call it off the main
+    /// thread.
+    pub fn upgrade(self: *Sites, name: []const u8, options: UpgradeOptions) !void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const config = try core.Config.load(self.io, arena.allocator(), self.env);
         var site = try locate(&config, name);
         const chosen = try core.upgrade.plan(&config, site);
         try core.upgrade.run(&config, &site, chosen, .{
-            .accept_left_out = accept_left_out,
+            .accept_left_out = options.accept_left_out,
+            .anyway = options.anyway,
         });
     }
 
