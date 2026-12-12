@@ -67,8 +67,8 @@ pub const Sites = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    /// The `publr` command Desktop runs: beside its executable, `$DESKTOP_PUBLR`, or on the
-    /// PATH (started from the Finder there is no shell PATH, so the bundled one comes first).
+    /// The `publr` command Desktop runs: its own, beside its executable, or `$DESKTOP_PUBLR`
+    /// for a development build; never another one on the PATH.
     command_path: []const u8,
     list: std.ArrayList(Site) = .empty,
     /// The default folder, where New project puts sites.
@@ -473,30 +473,20 @@ fn locate(config: *const core.Config, name: []const u8) !core.Site {
     return error.NoSuchSite;
 }
 
-/// The `publr` command for Desktop to run: beside its own executable (inside the app,
-/// `Contents/MacOS/publr`), `$DESKTOP_PUBLR`, or the first on the PATH.
+/// The `publr` command for Desktop to run: its own, beside its executable (inside the app,
+/// `Contents/MacOS/publr`), or `$DESKTOP_PUBLR` for a development build. Never another `publr`
+/// on the PATH: one command per machine, the one this Desktop carries and updates. A build with
+/// neither gets the path its own would have, and running it says the command is missing.
 pub fn commandPath(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) []const u8 {
-    const cwd = std.Io.Dir.cwd();
-    if (std.process.executableDirPathAlloc(io, gpa)) |dir| {
-        const beside = std.fs.path.join(gpa, &.{ dir, "publr" }) catch "";
-        gpa.free(dir);
-        if (beside.len > 0) {
-            if (cwd.access(io, beside, .{})) |_| return beside else |_| gpa.free(beside);
-        }
-    } else |_| {}
-    if (env.get("DESKTOP_PUBLR")) |given| return given;
-    return onPath(gpa, io, env) orelse "publr";
-}
-
-/// The first `publr` on the PATH, or null.
-pub fn onPath(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ?[]const u8 {
-    const path = env.get("PATH") orelse return null;
-    var dirs = std.mem.tokenizeScalar(u8, path, ':');
-    while (dirs.next()) |dir| {
-        const candidate = std.fs.path.join(gpa, &.{ dir, "publr" }) catch continue;
-        if (std.Io.Dir.cwd().access(io, candidate, .{})) |_| return candidate else |_| gpa.free(candidate);
+    const dir = std.process.executableDirPathAlloc(io, gpa) catch return env.get("DESKTOP_PUBLR") orelse "publr";
+    defer gpa.free(dir);
+    const beside = std.fs.path.join(gpa, &.{ dir, "publr" }) catch return env.get("DESKTOP_PUBLR") orelse "publr";
+    if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| {}
+    if (env.get("DESKTOP_PUBLR")) |given| {
+        gpa.free(beside);
+        return given;
     }
-    return null;
+    return beside;
 }
 
 /// A folder as people read it: the home folder as `~`.

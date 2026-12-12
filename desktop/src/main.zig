@@ -4553,6 +4553,7 @@ fn noticeState() sheet.State {
         .description = notice_text,
         .fields = &.{},
         .primary = translated("OK"),
+        .notice = true,
         .primary_enabled = true,
         .hover = sheet_hover,
         .window_width = @floatCast(size.w),

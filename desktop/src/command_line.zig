@@ -1,7 +1,8 @@
 //! Terminal's `publr`: Desktop carries the command and puts it on the PATH each time it
 //! starts, the way its install script does (`cli/install.sh`): `~/.local/bin/publr` a link to
 //! the one inside the app, and that folder added to the shell's profile once. Nothing to
-//! press. A `publr` installed another way there (a file, not a link) is left as it is.
+//! press. One `publr` per machine: a copy of the command put there another way (install.sh)
+//! is replaced by the link, silently: `publr` works as before and updates with Desktop.
 
 const std = @import("std");
 
@@ -24,7 +25,8 @@ pub fn ensure(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     };
 }
 
-/// `bin/publr` a link to `bundled`: made, or moved there from an older Desktop.
+/// `bin/publr` a link to `bundled`: made, moved there from an older Desktop, or put in place of
+/// a copy of the command.
 fn link(gpa: std.mem.Allocator, io: std.Io, bundled: []const u8, bin: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     const at = try std.fs.path.join(gpa, &.{ bin, "publr" });
@@ -37,10 +39,12 @@ fn link(gpa: std.mem.Allocator, io: std.Io, bundled: []const u8, bin: []const u8
     } else |err| switch (err) {
         error.FileNotFound => {},
         // A `publr` put there another way: the command, as the install script copies it, is
-        // left as it is; a Publr server binary there (an old install) hides the command, so it
-        // is moved aside as `publr-<its version>` and the command linked in its place.
-        error.NotLink => {
-            if (isCommand(gpa, io, at)) return;
+        // replaced (nothing would update it); a Publr server binary there (an old install)
+        // hides the command, so it is moved aside as `publr-<its version>`. Either way the
+        // command is linked in its place.
+        error.NotLink => if (isCommand(gpa, io, at)) {
+            try cwd.deleteFile(io, at);
+        } else {
             try moveAside(gpa, io, at, bin);
         },
         else => return err,
