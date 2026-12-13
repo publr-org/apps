@@ -133,6 +133,8 @@ const ProjectTab = struct {
     move: ?moving.State = null,
     /// Its apps being asked of the Publr it lives on.
     apps_loading: bool = false,
+    /// A self-hosted site ended this computer's sign-in: it offers signing in again.
+    signed_out: bool = false,
     /// Work on it pressed with no copy here: the copy, once cloned, goes to the agent.
     work_after_clone: bool = false,
 };
@@ -203,13 +205,21 @@ var open_sheet: ?enum {
     add_server,
 } = null;
 /// What the rename sheet renames: a project on Cloud (its slug; a folder linked to it is
-/// renamed there), or a site only on this Mac (its folder's name). Owned by `gpa`.
+/// renamed there), a site only on this Mac (its folder's name), or an app (its own name in
+/// the project `rename_app_of`). Owned by `gpa`.
 var rename_target: union(enum) {
     cloud: []const u8,
     local: []const u8,
+    app: []const u8,
 } = .{
     .local = "",
 };
+/// The project of the app being renamed. Owned by `gpa`.
+var rename_app_of: struct {
+    /// Its folder's name on this Mac; empty for one that is only elsewhere.
+    folder: []const u8 = "",
+    live: []const u8 = "",
+} = .{};
 /// Its name when the sheet opened, for the title and to tell a change.
 var rename_current: []const u8 = "";
 var rename_field: ui.TextField = undefined;
@@ -1570,6 +1580,17 @@ fn renameLocal(name: []const u8) void {
     }, p.name);
 }
 
+/// Rename on an app's card: the name people read for it, as Settings, Apps in the admin does.
+fn renameApp(pt: *const ProjectTab, app: project.App) void {
+    for ([_][]const u8{ rename_app_of.folder, rename_app_of.live }) |held| if (held.len > 0) gpa.free(held);
+    rename_app_of = .{};
+    rename_app_of.folder = gpa.dupe(u8, pt.folder) catch return;
+    rename_app_of.live = gpa.dupe(u8, pt.live) catch return;
+    openRename(.{
+        .app = app.name,
+    }, app.label);
+}
+
 fn openRename(target: @TypeOf(rename_target), current: []const u8) void {
     switch (rename_target) {
         inline else => |held| if (held.len > 0) gpa.free(held),
@@ -1581,6 +1602,9 @@ fn openRename(target: @TypeOf(rename_target), current: []const u8) void {
         },
         .local => |name| .{
             .local = gpa.dupe(u8, name) catch return,
+        },
+        .app => |name| .{
+            .app = gpa.dupe(u8, name) catch return,
         },
     };
     rename_current = gpa.dupe(u8, current) catch "";
@@ -1600,6 +1624,7 @@ fn renameProblem(typed: []const u8) ?[]const u8 {
     return switch (rename_target) {
         .cloud => if (typed.len > 60) translated("At most 60 characters.") else null,
         .local => nameProblem(typed),
+        .app => if (typed.len > 64) translated("At most 64 characters.") else null,
     };
 }
 
@@ -1610,6 +1635,7 @@ fn renameState(fields: *[2]sheet.Field) sheet.State {
     const hint = switch (rename_target) {
         .cloud => translated("Its address stays the same."),
         .local => translated("Also the folder\u{2019}s name, and how the publr command finds it."),
+        .app => translated("Its address and its content stay as they are."),
     };
     const note: ?sheet.Note = if (sheet_error) |e| .{
         .text = e,
@@ -1623,14 +1649,16 @@ fn renameState(fields: *[2]sheet.Field) sheet.State {
         .text = hint,
     };
     fields[0] = .{
-        .label = translated("Project name"),
+        .label = if (rename_target == .app) translated("App name") else translated("Project name"),
         .field = &rename_field,
         .note = note,
     };
     return .{
-        .title = filled(frame_arena.allocator(), translated("Rename {project}"), .{
+        .title = (if (rename_target == .app) filled(frame_arena.allocator(), translated("Rename {app}"), .{
+            .app = rename_current,
+        }) else filled(frame_arena.allocator(), translated("Rename {project}"), .{
             .project = rename_current,
-        }) catch "",
+        })) catch "",
         .description = "",
         .fields = fields[0..1],
         .primary = translated("Rename"),
@@ -1658,6 +1686,7 @@ fn saveRename() void {
             };
             platform.spawn(RenameSite.run, .{job}) catch return;
         },
+        .app => |name| RenameApp.start(name, typed),
     }
 }
 
@@ -1670,7 +1699,7 @@ fn renamedOnCloud(problem: ?[]const u8) void {
     // Its open tab takes the new name now; Home, once Cloud is read again.
     const slug = switch (rename_target) {
         .cloud => |held| held,
-        .local => "",
+        .local, .app => "",
     };
     const name = std.mem.trim(u8, rename_field.value(), " ");
     for (tabs.items) |*t| {
@@ -1723,6 +1752,88 @@ const RenameSite = struct {
         }
         renameRecent(self.from, self.to);
         refreshSites();
+        closeSheet();
+    }
+};
+
+/// An app renamed by the command (`publr apps rename`), off the main thread: in the project's
+/// folder, or on the site itself when it is only elsewhere.
+const RenameApp = struct {
+    arena: std.heap.ArenaAllocator,
+    folder: []const u8 = "",
+    live: []const u8 = "",
+    /// Where the command runs; empty for a site elsewhere.
+    dir: []const u8 = "",
+    app: []const u8 = "",
+    label: []const u8 = "",
+    problem: ?[]const u8 = null,
+
+    fn start(app: []const u8, label: []const u8) void {
+        const self = gpa.create(RenameApp) catch return;
+        self.* = .{
+            .arena = .init(gpa),
+        };
+        self.fill(app, label) catch return self.end();
+        platform.spawn(run, .{self}) catch return self.end();
+    }
+
+    fn fill(self: *RenameApp, app: []const u8, label: []const u8) !void {
+        const a = self.arena.allocator();
+        var db: [512]u8 = undefined;
+        self.folder = try a.dupe(u8, rename_app_of.folder);
+        self.live = try a.dupe(u8, rename_app_of.live);
+        if (self.folder.len > 0) self.dir = try a.dupe(u8, siteDir(&db, self.folder));
+        self.app = try a.dupe(u8, app);
+        self.label = try a.dupe(u8, label);
+    }
+
+    fn end(self: *RenameApp) void {
+        sheet_busy = null;
+        self.arena.deinit();
+        gpa.destroy(self);
+        redrawAll();
+    }
+
+    fn run(self: *RenameApp) void {
+        const here = [_][]const u8{ sites.command_path, "--as-admin", "apps", "rename", "--app", self.app, "--label", self.label };
+        const there = [_][]const u8{ sites.command_path, "--site", self.live, "apps", "rename", "--app", self.app, "--label", self.label };
+        if (std.process.run(self.arena.allocator(), io, .{
+            .argv = if (self.dir.len > 0) &here else &there,
+            .cwd = if (self.dir.len > 0) .{
+                .path = self.dir,
+            } else .inherit,
+            .environ_map = env_map,
+        })) |result| {
+            if (result.term != .exited or result.term.exited != 0) {
+                std.debug.print("desktop: renaming the app {s}: {s}\n", .{ self.app, result.stderr });
+                // A release from before apps could be renamed does not know the command.
+                self.problem = if (std.mem.indexOf(u8, result.stderr, "unknown command") != null)
+                    translated("The Publr this project runs can\u{2019}t rename apps yet. Update the project first.")
+                else
+                    translated("The app could not be renamed.");
+            }
+        } else |_| self.problem = translated("The app could not be renamed.");
+        platform.runOnMain(self, finish);
+    }
+
+    fn finish(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *RenameApp = @ptrCast(@alignCast(ctx));
+        defer self.end();
+        if (self.problem) |pr| {
+            sheet_error = pr;
+            return;
+        }
+        for (tabs.items) |*t| {
+            const pt = t.project;
+            if (!std.mem.eql(u8, pt.folder, self.folder) or !std.mem.eql(u8, pt.live, self.live)) continue;
+            const a = pt.arena.allocator();
+            if (self.dir.len == 0) {
+                startRemote(.apps, pt.live, "");
+                continue;
+            }
+            const base = if (pt.live.len > 0) pt.live else if (sites.find(pt.folder)) |s| a.dupe(u8, s.address) catch "" else "";
+            pt.apps = project.readApps(io, a, self.dir, base);
+        }
         closeSheet();
     }
 };
@@ -2161,6 +2272,8 @@ fn serverAdded(address: []const u8) void {
     if (open_sheet == .add_server) closeSheet();
     var nb: [256]u8 = undefined;
     thumbs.take(serverThumbName(&nb, address), address);
+    // Signed in again from its own tab: its apps can be read now.
+    if (remoteTab(address)) |pt| if (pt.signed_out) startRemote(.apps, pt.live, "");
     view = .servers;
     if (servers.no_browser) std.debug.print("desktop: {s} added\n", .{address}) else openServerAdmin(address);
 }
@@ -3776,6 +3889,7 @@ fn projectPage(i: usize) project.State {
         .advanced = pt.advanced,
         .move = pt.move,
         .apps_loading = pt.apps_loading,
+        .signed_out = pt.signed_out,
         .apps_unread = pt.apps_unread,
         .app_thumbs = app_thumbs,
         .space = if (pt.space.len > 0) pt.space else spaceOf(pt.live),
@@ -3812,7 +3926,7 @@ fn clickProject(i: usize, target: project.Target) void {
         .use_pin => choosePublr(pt.folder, true),
         .admin, .apps_admin => {
             if (done) pt.move = null;
-            if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
+            if (target == .apps_admin and pt.signed_out) servers.add(pt.live) else if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
         },
         .site, .address => {
             if (done) pt.move = null;
@@ -3822,6 +3936,7 @@ fn clickProject(i: usize, target: project.Target) void {
             var buf: [2048]u8 = undefined;
             platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}", .{pt.apps[k].address}, 0) catch return);
         },
+        .rename_app => |k| if (k < pt.apps.len) renameApp(pt, pt.apps[k]),
         .retry => if (pt.move) |m| {
             pt.move = null;
             if (m.direction == .up) retryShare(pt.folder) else startClone(pt);
@@ -3996,6 +4111,8 @@ const RemoteJob = struct {
     apps: ?[]const project.App = null,
     /// No device token for the project, and none asked for yet.
     needs_sign_in: bool = false,
+    /// The site no longer takes the token kept here.
+    ended: bool = false,
     ok: bool = false,
     /// What a failed clone said last.
     line: []const u8 = "",
@@ -4014,7 +4131,7 @@ const RemoteJob = struct {
         }
         switch (self.kind) {
             .apps => if (token) |t| {
-                self.apps = remote.apps(io, a, env_map, self.live, t);
+                self.apps = remote.apps(io, a, env_map, self.live, t, &self.ended);
             },
             .clone => self.clone(a),
         }
@@ -4075,9 +4192,11 @@ const RemoteJob = struct {
                 pt.apps_loading = false;
                 const read = self.apps orelse {
                     pt.apps_unread = pt.folder.len == 0;
-                    return;
+                    pt.signed_out = pt.server and self.ended;
+                    return redrawAll();
                 };
                 pt.apps_unread = false;
+                pt.signed_out = false;
                 const copy = a.alloc(project.App, read.len) catch return;
                 for (read, copy) |app, *to| to.* = .{
                     .name = a.dupe(u8, app.name) catch "",

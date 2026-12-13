@@ -828,6 +828,33 @@ msgstr "Zmień nazwę"
 msgid "Rename {project}"
 msgstr "Zmień nazwę projektu {project}"
 
+msgid "This Mac is signed out of the site"
+msgstr "Ten Mac jest wylogowany z tej witryny"
+
+msgid "The site ended the sign-in. Sign in again to see its apps."
+msgstr "Witryna zakończyła sesję. Zaloguj się ponownie, aby zobaczyć jej aplikacje."
+
+msgid "Sign in again"
+msgstr "Zaloguj się ponownie"
+
+msgid "Rename {app}"
+msgstr "Zmień nazwę aplikacji {app}"
+
+msgid "App name"
+msgstr "Nazwa aplikacji"
+
+msgid "At most 64 characters."
+msgstr "Najwyżej 64 znaki."
+
+msgid "Its address and its content stay as they are."
+msgstr "Jej adres i treść się nie zmieniają."
+
+msgid "The app could not be renamed."
+msgstr "Nie udało się zmienić nazwy aplikacji."
+
+msgid "The Publr this project runs can’t rename apps yet. Update the project first."
+msgstr "Wersja Publr w tym projekcie nie potrafi jeszcze zmieniać nazw aplikacji. Najpierw zaktualizuj projekt."
+
 msgid "Its address stays the same."
 msgstr "Jego adres się nie zmienia."
 

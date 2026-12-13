@@ -117,7 +117,8 @@ pub const Target = union(enum) {
     finder,
     /// The folder's path to the clipboard, to open it in Terminal.
     copy_path,
-    /// An app card's Edit (its name and path) and Remove.
+    /// An app card's Rename: the name people read for it.
+    rename_app: usize,
     /// Advanced, at the details' foot: fold or unfold it.
     advanced,
     /// Under Advanced: a build of Publr for this project, or its own version again.
@@ -168,6 +169,8 @@ pub const State = struct {
     move: ?moving.State = null,
     /// Its apps are being asked of the Publr it lives on: placeholder cards meanwhile.
     apps_loading: bool = false,
+    /// A self-hosted site that no longer takes this computer's sign-in.
+    signed_out: bool = false,
     /// Its apps could not be read from where it lives (a proxy's sign-in in front of it, say).
     apps_unread: bool = false,
     apps: []const App,
@@ -356,6 +359,18 @@ fn cardHeight(s: State) f32 {
     return cardWidth(s) * card_thumb_ratio + card_body + card_foot;
 }
 
+/// Rename, at the right end of a card's foot.
+fn appRenameRect(s: State, u: *ui.Ui, k: usize) ui.Rect {
+    const r = cardRect(s, k);
+    const w = u.measure(translated("Rename"), foot_text) + 16;
+    return .{
+        .x = r.x + r.w - 10 - w,
+        .y = r.y + r.h - card_foot,
+        .w = w,
+        .h = card_foot,
+    };
+}
+
 const foot_text: ui.TextStyle = .{
     .size = 12,
 };
@@ -388,6 +403,15 @@ fn detailsTop(s: State, u: *ui.Ui) f32 {
 
 /// What shows in place of the app cards when there are none, or none could be read.
 fn emptyApps(s: State) empty.State {
+    if (s.apps_unread and s.signed_out) return .{
+        .icon = icons.alert_triangle,
+        .title = translated("This Mac is signed out of the site"),
+        .description = translated("The site ended the sign-in. Sign in again to see its apps."),
+        .action = translated("Sign in again"),
+        .primary = true,
+        .compact = true,
+        .hovered = same(s.hover, .apps_admin),
+    };
     if (s.apps_unread) return .{
         .icon = icons.alert_triangle,
         .title = translated("Desktop couldn\u{2019}t read its apps"),
@@ -673,6 +697,7 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     }
     if (cardsShown(s) == 0 and empty.hit(u, emptyAppsRect(s, u), emptyApps(s), x, y)) return .apps_admin;
     for (0..s.apps.len) |k| {
+        if (appRenameRect(s, u, k).contains(x, y)) return .{ .rename_app = k };
         if (cardRect(s, k).contains(x, y)) return .{ .app = k };
     }
     var list: [5]Detail = undefined;
@@ -1213,6 +1238,11 @@ fn appCard(u: *ui.Ui, s: State, t: *const Theme, app: App, k: usize) !void {
     }, app.mount, .{
         .size = 12,
         .color = t.text2,
+    });
+    try u.text(appRenameRect(s, u, k), translated("Rename"), .{
+        .size = foot_text.size,
+        .color = if (same(s.hover, .{ .rename_app = k })) t.text else t.text2,
+        .@"align" = .center,
     });
     try u.box(r, .{
         .border = if (hovered) t.input else t.border,

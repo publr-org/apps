@@ -38,8 +38,9 @@ pub fn tokenFor(
 
 /// The project's apps, as its Publr lists them (`apps.files`, then each `app.zon` by
 /// `apps.read`). Null when they could not be read: unreachable, refused, or something in
-/// front of the site (a proxy's sign-in) answering instead.
-pub fn apps(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, address: []const u8, token: []const u8) ?[]project.App {
+/// front of the site (a proxy's sign-in) answering instead. `ended` is set when the site
+/// itself no longer takes the token: revoked there, or expired.
+pub fn apps(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, address: []const u8, token: []const u8, ended: *bool) ?[]project.App {
     const base = std.mem.trimEnd(u8, address, "/");
     // Behind a Google proxy, the ID token the command's sign-in keeps for it (`gate.zig`).
     const where: core.gate.Where = .{ .io = io, .arena = arena, .env = env };
@@ -49,7 +50,7 @@ pub fn apps(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Enviro
             path: []const u8,
         } = &.{},
     };
-    const listed = call(Files, io, arena, base, "apps.files", "{}", token, proxy) orelse return null;
+    const listed = call(Files, io, arena, base, "apps.files", "{}", token, proxy, ended) orelse return null;
     var found: std.ArrayList(project.App) = .empty;
     for (listed.files) |file| {
         // `<app>/app.zon`, one level down.
@@ -60,7 +61,7 @@ pub fn apps(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Enviro
             content: []const u8 = "",
         };
         const body = std.json.Stringify.valueAlloc(arena, .{ .path = file.path }, .{}) catch continue;
-        const read = call(Read, io, arena, base, "apps.read", body, token, proxy) orelse continue;
+        const read = call(Read, io, arena, base, "apps.read", body, token, proxy, ended) orelse continue;
         found.append(arena, project.appOf(arena, file.path[0..slash], read.content, base)) catch break;
     }
     project.sortApps(found.items);
@@ -76,6 +77,7 @@ fn call(
     body: []const u8,
     token: []const u8,
     proxy: ?[]const u8,
+    ended: *bool,
 ) ?Out {
     const url = std.fmt.allocPrint(arena, "{s}/api/{s}", .{ base, operation }) catch return null;
     const reply = core.remote.post(io, arena, .{
@@ -84,6 +86,8 @@ fn call(
         .token = token,
         .proxy = proxy,
     }) catch return null;
+    // Publr refuses in its own JSON; a proxy's sign-in page is not the site's answer.
+    if (reply.status == .unauthorized and std.mem.startsWith(u8, std.mem.trimStart(u8, reply.body, " \r\n"), "{")) ended.* = true;
     if (reply.status != .ok or reply.body.len > reply_bytes_max) return null;
     // `/api/<operation>` answers `{ "result": <its answer>, "meta": … }`.
     const Envelope = struct {
