@@ -687,9 +687,6 @@ msgstr "Kopiuj polecenie"
 msgid "Some plugins or pages would stop working on the new Publr, so the project stays on its release. Update it by hand to see which."
 msgstr "Niektóre wtyczki lub strony przestałyby działać na nowym Publr, więc projekt zostaje na swojej wersji. Zaktualizuj go ręcznie, aby zobaczyć które."
 
-msgid "That Publr can’t check whether everything in this project works on it, so the project wasn’t updated by itself. You can update it by hand."
-msgstr "Ta wersja Publr nie potrafi sprawdzić, czy wszystko w tym projekcie będzie na niej działać, więc projekt nie został zaktualizowany automatycznie. Możesz zaktualizować go ręcznie."
-
 msgid "The new Publr couldn’t check a copy of this project. Nothing was changed."
 msgstr "Nowy Publr nie mógł sprawdzić kopii tego projektu. Nic się nie zmieniło."
 

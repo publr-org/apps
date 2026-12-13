@@ -3171,7 +3171,6 @@ fn upgradeProblem(e: anyerror) []const u8 {
         error.RepairUnavailable => translated("The Publr Cloud runs can\u{2019}t repair this project yet. A later Publr release will."),
         error.RepairRefused => translated("Its database can\u{2019}t be repaired. Nothing was changed."),
         error.WouldBreak => translated("Some plugins or pages would stop working on the new Publr, so the project stays on its release. Update it by hand to see which."),
-        error.NotChecked => translated("That Publr can\u{2019}t check whether everything in this project works on it, so the project wasn\u{2019}t updated by itself. You can update it by hand."),
         error.CheckFailed => translated("The new Publr couldn\u{2019}t check a copy of this project. Nothing was changed."),
         error.NotStarted => translated("It didn\u{2019}t start on the new Publr, so it was put back as it was."),
         else => translated("The update didn\u{2019}t work. The project is as it was."),
@@ -3302,8 +3301,11 @@ fn adoptUpdatesChoice() void {
 /// Projects on this Mac behind the Publr Cloud runs, moved to it one at a time off the main
 /// thread (`publr upgrade`: backed up, put back if it does not start). A dev build is the
 /// person's to convert; a shared site's copy follows Cloud by itself. A failure stays on
-/// the card until an update succeeds.
+/// the card until an update succeeds; a release that cannot check the project is no failure,
+/// the project waits for the next one.
 var auto_updating = false;
+/// By project, the release that could not check it: not asked again for the same one.
+var update_waits: std.StringHashMapUnmanaged([]u8) = .empty;
 
 fn updateBehind() void {
     if (auto_updating or !projectsUpdate()) return;
@@ -3313,6 +3315,7 @@ fn updateBehind() void {
         if (s.live.len > 0 or st.state != .update_available) continue;
         if (std.mem.eql(u8, st.runs, core_compat.development)) continue;
         if (update_failed.get(s.name) != null) continue;
+        if (update_waits.get(s.name)) |release| if (std.mem.eql(u8, release, st.cloud)) continue;
         names.append(gpa, gpa.dupe(u8, s.name) catch continue) catch {};
     }
     if (names.items.len == 0) return names.deinit(gpa);
@@ -3328,13 +3331,12 @@ fn updateBehind() void {
 
 const AutoUpdate = struct {
     names: std.ArrayList([]u8),
-    /// Why each failed, beside its name; empty for one that updated.
-    why: std.ArrayList([]const u8) = .empty,
+    /// How each went, beside its name.
+    results: std.ArrayList(anyerror!void) = .empty,
 
     fn run(self: *AutoUpdate) void {
         for (self.names.items) |name| {
-            const problem: []const u8 = if (sites.autoUpdate(name)) "" else |e| upgradeProblem(e);
-            self.why.append(gpa, problem) catch {};
+            self.results.append(gpa, sites.autoUpdate(name)) catch {};
         }
         platform.runOnMain(self, done);
     }
@@ -3343,16 +3345,32 @@ const AutoUpdate = struct {
         const self: *AutoUpdate = @ptrCast(@alignCast(ctx));
         defer gpa.destroy(self);
         for (self.names.items, 0..) |name, k| {
-            const why = if (k < self.why.items.len) self.why.items[k] else "";
-            if (why.len > 0) {
-                update_failed.put(gpa, name, why) catch gpa.free(name);
-            } else gpa.free(name);
+            const result = if (k < self.results.items.len) self.results.items[k] else {};
+            if (result) gpa.free(name) else |e| switch (e) {
+                error.NotChecked => waits(name),
+                else => update_failed.put(gpa, name, upgradeProblem(e)) catch gpa.free(name),
+            }
         }
         self.names.deinit(gpa);
-        self.why.deinit(gpa);
+        self.results.deinit(gpa);
         auto_updating = false;
         refreshSites();
         redrawAll();
+    }
+
+    /// `name` (owned) left until Cloud runs another release.
+    fn waits(name: []u8) void {
+        const standing = if (sites.find(name)) |s| s.standing else null;
+        const release = gpa.dupe(u8, if (standing) |st| st.cloud else "") catch return gpa.free(name);
+        const entry = update_waits.getOrPut(gpa, name) catch {
+            gpa.free(release);
+            return gpa.free(name);
+        };
+        if (entry.found_existing) {
+            gpa.free(entry.value_ptr.*);
+            gpa.free(name);
+        }
+        entry.value_ptr.* = release;
     }
 };
 
