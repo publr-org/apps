@@ -115,6 +115,20 @@ pub fn hostOf(origin: []const u8) []const u8 {
     return after[0..end];
 }
 
+/// Whether two hosts are one Cloud project's, its site or its admin: the first label up to
+/// `--` and the domain after it agree (`shop-k3v9q2.publr.app`,
+/// `shop-k3v9q2--admin.publr.app`). `shop.a.com` and `shop.b.com` are two sites.
+pub fn sameProject(a: []const u8, b: []const u8) bool {
+    const dot_a = std.mem.indexOfScalar(u8, a, '.') orelse return false;
+    const dot_b = std.mem.indexOfScalar(u8, b, '.') orelse return false;
+    return std.ascii.eqlIgnoreCase(a[dot_a..], b[dot_b..]) and
+        std.ascii.eqlIgnoreCase(slugOf(a[0..dot_a]), slugOf(b[0..dot_b]));
+}
+
+fn slugOf(label: []const u8) []const u8 {
+    return label[0 .. std.mem.indexOf(u8, label, "--") orelse label.len];
+}
+
 /// Whether `admin` (`host[:port]`) is the admin of the site at `site` (`host[:port]`): the
 /// site's name with `admin.` in front, on the same port (`admin.shop.localhost` of
 /// `shop.localhost`).
@@ -122,6 +136,12 @@ pub fn adminOf(site: []const u8, admin: []const u8) bool {
     const prefix = "admin.";
     return site.len > 0 and admin.len == site.len + prefix.len and
         std.ascii.startsWithIgnoreCase(admin, prefix) and std.ascii.eqlIgnoreCase(admin[prefix.len..], site);
+}
+
+/// The same for a site named under `.localhost`, ports left out of both: the name alone says
+/// which site it is, also when its admin was opened at the server's own port.
+pub fn adminOfNamed(site: []const u8, admin: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(site, ".localhost") and adminOf(site, admin);
 }
 
 /// A host of this Mac: `localhost`, `127.0.0.1`, or a name under `.localhost`.
@@ -159,10 +179,22 @@ test "a Build link" {
     try std.testing.expectEqual(ai_tools.Tool.claude, link.build.tool);
     try std.testing.expectEqualStrings("make a shop for \u{17C}", link.build.prompt);
     try std.testing.expect(adminOf("shop.localhost", "admin.shop.localhost"));
+    try std.testing.expect(adminOf("shop.example.com:8300", "admin.shop.example.com:8300"));
+    try std.testing.expect(sameProject("shop-k3v9q2.publr.app", "shop-k3v9q2--admin.publr.app"));
+    try std.testing.expect(!sameProject("shop.a.com", "shop.b.com"));
+    try std.testing.expect(!sameProject("shop-k3v9q2.publr.app", "shop-z1.publr.app"));
     try std.testing.expect(adminOf("shop.localhost:8103", "admin.shop.localhost:8103"));
     try std.testing.expect(!adminOf("shop.localhost", "admin.shop-2.localhost"));
     try std.testing.expect(!adminOf("shop.localhost:8103", "admin.shop.localhost"));
     try std.testing.expect(local(hostOf(link.build.site)));
+}
+
+test "a local admin at its server's own port" {
+    const admin = hostOf("http://admin.shop.localhost:8100");
+    try std.testing.expect(adminOfNamed(hostOf("http://shop.localhost"), admin));
+    try std.testing.expect(!adminOfNamed(hostOf("http://bakery.localhost"), admin));
+    // `localhost` is many sites, told apart by their ports only.
+    try std.testing.expect(!adminOfNamed("localhost", "admin.localhost"));
 }
 
 test "an Open link" {

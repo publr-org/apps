@@ -237,8 +237,8 @@ pub const Sites = struct {
     /// `admin` is its first admin, signed in from Desktop; empty leaves it to the setup page.
     /// `how` is how it starts: Publr's own starter page, no app at all, or a preset's app,
     /// whose first message for an AI tool comes back in `gpa`, with the person's `answers`.
-    /// `tool` ("Claude Code"), when it is handed to one, is signed in on it as it is made: its
-    /// person made it here, so there is nothing to approve again.
+    /// `tool` ("Claude Code"), when it is handed to one: a connected tool works on every site
+    /// here, this one from its first start, with nothing to approve again.
     pub fn make(self: *Sites, name: []const u8, admin: []const u8, how: Start, answers: []const Answer, tool: []const u8) ?Made {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
@@ -252,14 +252,8 @@ pub const Sites = struct {
             return null;
         };
         self.noteStarted(name);
-        if (tool.len > 0) approve: {
-            const publr = core.versions.binary_for(&config, site) catch break :approve;
-            const kept = site.local.email;
-            _ = core.tool_device.approve(&config, site, publr, if (kept.len > 0) kept else admin, tool) catch |e| {
-                // The tool asks the person in the browser instead, as for any other site.
-                std.debug.print("desktop: signing {s} in on {s}: {t}\n", .{ tool, name, e });
-            };
-        }
+        // A connected AI tool works on it from its first start (`core.tool_device.ensure`).
+        _ = tool;
         const preset = switch (how) {
             .preset => |given| given,
             .starter, .no_app => return .{},

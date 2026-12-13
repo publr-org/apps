@@ -1972,11 +1972,9 @@ fn adminBaseOf(a: std.mem.Allocator, live: []const u8) ?[]const u8 {
 /// `path` of a project (`/admin`, a review's page) in the browser, signed in: a site on this
 /// Mac (`folder`, its name) through the command's one-time link, a project on Cloud (`live`,
 /// its address; Cloud's when it has both) through Cloud's sign-on landing on `path`. Signed
-/// out of Cloud, the page itself, where the admin's own sign-in asks. A page of the admin
-/// names the AI tools on this Mac (`withAgents`).
+/// out of Cloud, the page itself, where the admin's own sign-in asks.
 fn openInBrowserAt(folder: []const u8, live: []const u8, page: []const u8) void {
-    var ab: [4096]u8 = undefined;
-    const path = withAgents(page, &ab);
+    const path = page;
     if (live.len == 0) {
         if (folder.len > 0) openLocalInBrowser(folder, path);
         return;
@@ -2008,11 +2006,9 @@ fn browserSignedOn(signed: @import("cloud.zig").SignedOn) void {
 }
 
 /// A site on this Mac at `path` in the browser, through the command's one-time link made off
-/// the main thread: its server starts first when it is stopped. A page of the admin names the
-/// AI tools on this Mac (`withAgents`).
+/// the main thread: its server starts first when it is stopped.
 fn openLocalInBrowser(name: []const u8, page: []const u8) void {
-    var ab: [4096]u8 = undefined;
-    const path = withAgents(if (page.len > 0) page else "/admin", &ab);
+    const path = if (page.len > 0) page else "/admin";
     const job = gpa.create(BrowserLink) catch return;
     job.* = .{
         .name = gpa.dupe(u8, name) catch return gpa.destroy(job),
@@ -2243,9 +2239,8 @@ fn openServerTab(i: usize) void {
 /// The site's admin in the browser, at its own address: the browser keeps its own sign-in
 /// there (the site's login, or whatever stands in front of it).
 fn openServerAdmin(address: []const u8) void {
-    var ab: [512]u8 = undefined;
     var buf: [1024]u8 = undefined;
-    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ std.mem.trimEnd(u8, address, "/"), withAgents("/admin", &ab) }, 0) catch return);
+    platform.openInBrowser(std.fmt.bufPrintSentinel(&buf, "{s}/admin", .{std.mem.trimEnd(u8, address, "/")}, 0) catch return);
 }
 
 fn openAddServer() void {
@@ -2633,11 +2628,10 @@ fn startBuild() void {
     const kind = kind_list[kind_pick];
     const preset = kind_names[kind_pick];
     var pb: [256]u8 = undefined;
-    var ab: [320]u8 = undefined;
-    const path = withAgents(if (kind.none or preset.len == 0)
+    const path = if (kind.none or preset.len == 0)
         "/admin/build"
     else
-        std.fmt.bufPrint(&pb, "/admin/build?kind={s}", .{preset}) catch "/admin/build", &ab);
+        std.fmt.bufPrint(&pb, "/admin/build?kind={s}", .{preset}) catch "/admin/build";
     build_problem = null;
     welcome_hover = .none;
     if (cloudOffered()) {
@@ -2668,26 +2662,6 @@ fn startBuild() void {
         build_problem = translated("The project could not be made.");
         redrawAll();
     };
-}
-
-/// `path` with the AI tools on this Mac that Desktop opens for the admin's Build
-/// (`agents=claude,codex`): a project's agents are no devices of its own, so Build learns
-/// them from the link Desktop opens it with, and keeps them in that browser. `path` itself
-/// when it is no page of the admin, already says them, or no tool is here.
-fn withAgents(path: []const u8, buf: []u8) []const u8 {
-    if (!std.mem.startsWith(u8, path, "/admin")) return path;
-    if (std.mem.indexOf(u8, path, "agents=") != null) return path;
-    var w: std.Io.Writer = .fixed(buf);
-    w.writeAll(path) catch return path;
-    var any = false;
-    for ([_]ai_tools.Tool{ .claude, .codex, .cursor }) |tool| {
-        if (tools.status[@backingInt(tool)] == .missing) continue;
-        const lead = if (any) "," else if (std.mem.indexOfScalar(u8, path, '?') == null) "?agents=" else "&agents=";
-        w.writeAll(lead) catch return path;
-        w.writeAll(@tagName(tool)) catch return path;
-        any = true;
-    }
-    return if (any) w.buffered() else path;
 }
 
 /// Where the Cloud project made by Create project opens, signed in: `/admin/build?kind=…`.
@@ -4218,6 +4192,8 @@ const RemoteJob = struct {
                 }
                 moveEnded(self.live, .down, if (self.ok) null else if (self.line.len > 0) self.line else translated("Clone failed"));
                 // Work on it cloned it: the copy goes to the agent now.
+                // Build's Open waited for it: the tool starts in the copy.
+                clonedForBuild(self.live, self.ok);
                 const pt = remoteTab(self.live) orelse return redrawAll();
                 if (self.ok and pt.work_after_clone and pt.folder.len > 0) {
                     handOff(pt);
@@ -4543,23 +4519,6 @@ fn stopInBackground(name: []const u8) void {
 
 fn buildLink(b: links.Build) void {
     refreshSites();
-    const s = siteOfAdmin(b.site) orelse {
-        const a = frame_arena.allocator();
-        if (cloudProjectOfAdmin(b.site)) |p| return showNotice(
-            translated("This project isn\u{2019}t on this Mac"),
-            filled(a, translated("{name} is on Publr Cloud only. To build it with {tool}, the project has to be on this Mac first."), .{
-                .name = p.name,
-                .tool = b.tool.name(),
-            }) catch "",
-        );
-        return showNotice(
-            translated("No project on this Mac has this admin"),
-            filled(a, translated("{site} is not the admin of a project on this Mac, so {tool} has no folder to start in."), .{
-                .site = b.site,
-                .tool = b.tool.name(),
-            }) catch "",
-        );
-    };
     var cb: [1100]u8 = undefined;
     const command = tools.commandPath(b.tool, &cb) orelse "";
     if (b.tool != .cursor and command.len == 0) {
@@ -4571,6 +4530,26 @@ fn buildLink(b: links.Build) void {
             translated("Install it, or pick another tool on Build."),
         );
     }
+    // Not connected yet: Settings › AI tools at its row, where Connect is the one approval
+    // for every site on this Mac. Build's Open works once it is.
+    if (tools.status[@backingInt(b.tool)] != .connected) {
+        openSettings();
+        scroll = settings.toolScroll(settingsState(), u, b.tool);
+        redrawAll();
+        return;
+    }
+    const s = siteOfAdmin(b.site) orelse {
+        // A Cloud project or a self-hosted site with no copy here: its tab, the copy cloned,
+        // then the tool started in it.
+        if (elsewhereOfAdmin(b.site)) |pt| return cloneThenBuild(pt, b);
+        return showNotice(
+            translated("No project on this Mac has this admin"),
+            filled(frame_arena.allocator(), translated("{site} is not the admin of a project on this Mac, so {tool} has no folder to start in."), .{
+                .site = b.site,
+                .tool = b.tool.name(),
+            }) catch "",
+        );
+    };
     if (handoff.start(gpa, io, env_map, chosenTerminal(), b.tool, command, s.folder, b.prompt)) return;
     // The words are not lost: they wait on the clipboard for the person to paste.
     platform.setClipboardText(b.prompt);
@@ -4582,18 +4561,99 @@ fn buildLink(b: links.Build) void {
     );
 }
 
+/// Build's Open for a project with no copy here yet: once its clone is here, the tool
+/// starts in it with the person's words. One at a time; a later Open replaces it.
+const BuildAfterClone = struct {
+    live: []u8,
+    site: []u8,
+    tool: ai_tools.Tool,
+    prompt: []u8,
+
+    fn deinit(pending: BuildAfterClone) void {
+        gpa.free(pending.live);
+        gpa.free(pending.site);
+        gpa.free(pending.prompt);
+    }
+};
+var build_after_clone: ?BuildAfterClone = null;
+
+/// The project's tab opened (its dashboard shows the clone's progress) and its copy cloned,
+/// the tool waiting for it.
+fn cloneThenBuild(pt: *ProjectTab, b: links.Build) void {
+    std.debug.assert(pt.live.len > 0);
+    if (build_after_clone) |pending| pending.deinit();
+    build_after_clone = null;
+    const live = gpa.dupe(u8, pt.live) catch return;
+    const site = gpa.dupe(u8, b.site) catch return gpa.free(live);
+    const prompt = gpa.dupe(u8, b.prompt) catch {
+        gpa.free(live);
+        return gpa.free(site);
+    };
+    build_after_clone = .{
+        .live = live,
+        .site = site,
+        .tool = b.tool,
+        .prompt = prompt,
+    };
+    platform.activate();
+    startClone(pt);
+    redrawAll();
+}
+
+/// The clone of `live` ended: the tool waiting for it starts in the copy, or, when the clone
+/// failed, waits no more (the project's dashboard says why).
+fn clonedForBuild(live: []const u8, ok: bool) void {
+    const pending = build_after_clone orelse return;
+    if (!std.ascii.eqlIgnoreCase(hostOf(pending.live), hostOf(live))) return;
+    build_after_clone = null;
+    defer pending.deinit();
+    if (!ok) return;
+    buildLink(.{
+        .site = pending.site,
+        .tool = pending.tool,
+        .prompt = pending.prompt,
+    });
+}
+
+/// The tab of the project elsewhere whose admin is at `origin`, opened now: a Cloud project
+/// Desktop lists, or a self-hosted site added to it. Null for any other admin.
+fn elsewhereOfAdmin(origin: []const u8) ?*ProjectTab {
+    if (cloudProjectOfAdmin(origin)) |p| {
+        for (cloud.spaces) |sp| for (sp.projects) |one| {
+            if (std.mem.eql(u8, one.slug, p.slug)) openProjectTab(p.name, "", p.address, sp.name);
+        };
+        return remoteTab(p.address);
+    }
+    const host = hostOnly(origin);
+    for (servers.list.items, 0..) |address, i| {
+        const site = servers_module.hostOf(address);
+        if (std.ascii.eqlIgnoreCase(site, host) or links.adminOf(site, host)) {
+            openServerTab(i);
+            return remoteTab(address);
+        }
+    }
+    return null;
+}
+
 /// The project on this Mac whose admin is at `origin`: a local one by its name (the admin of
-/// `http://shop.localhost` is `http://admin.shop.localhost`), a folder linked to Cloud by its
-/// project's address.
+/// `http://shop.localhost` is `http://admin.shop.localhost`), a self-hosted site's copy by the
+/// site's address, a folder linked to Cloud by its project's address.
 fn siteOfAdmin(origin: []const u8) ?sites_module.Site {
     const host = links.hostOf(origin);
     if (links.local(host)) {
         for (sites.list.items) |s| if (s.address.len > 0 and links.adminOf(hostOnly(s.address), hostOnly(origin))) return s;
+        for (sites.list.items) |s| if (s.address.len > 0 and links.adminOfNamed(links.hostOf(s.address), host)) return s;
         return null;
     }
-    const slug = cloudSlugOf(host);
+    // A self-hosted site's copy here, its admin at the site's own host or at `admin.` before it.
+    for (servers.list.items) |address| {
+        const site = servers_module.hostOf(address);
+        const at = hostOnly(origin);
+        if (!std.ascii.eqlIgnoreCase(site, at) and !links.adminOf(site, at)) continue;
+        if (serverCopy(address)) |s| return s;
+    }
     for (sites.list.items) |s| {
-        if (s.live.len > 0 and std.mem.eql(u8, cloudSlugOf(links.hostOf(s.live)), slug)) return s;
+        if (s.live.len > 0 and links.sameProject(links.hostOf(s.live), host)) return s;
         if (s.live_admin.len > 0 and std.ascii.eqlIgnoreCase(links.hostOf(s.live_admin), host)) return s;
     }
     return null;
@@ -4601,18 +4661,11 @@ fn siteOfAdmin(origin: []const u8) ?sites_module.Site {
 
 /// The Cloud project whose admin is at `origin`, when Desktop is signed in and lists it.
 fn cloudProjectOfAdmin(origin: []const u8) ?@import("cloud.zig").Project {
-    const slug = cloudSlugOf(links.hostOf(origin));
+    const host = links.hostOf(origin);
     for (cloud.spaces) |sp| for (sp.projects) |p| {
-        if (std.mem.eql(u8, cloudSlugOf(links.hostOf(p.address)), slug)) return p;
+        if (links.sameProject(links.hostOf(p.address), host)) return p;
     };
     return null;
-}
-
-/// A Cloud host's project: its first label up to `--` (`shop-k3v9q2--admin.publr.app` is
-/// `shop-k3v9q2`).
-fn cloudSlugOf(host: []const u8) []const u8 {
-    const label = host[0 .. std.mem.indexOfScalar(u8, host, '.') orelse host.len];
-    return label[0 .. std.mem.indexOf(u8, label, "--") orelse label.len];
 }
 
 /// The host and port of an address, without its path or query.
