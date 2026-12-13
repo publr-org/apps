@@ -428,6 +428,16 @@ pub const Sites = struct {
         });
     }
 
+    /// `name` moved to Cloud's release with nobody asked, unless the command's helper did it
+    /// meanwhile. Call it off the main thread.
+    pub fn autoUpdate(self: *Sites, name: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const config = try core.Config.load(self.io, arena.allocator(), self.env);
+        var site = try locate(&config, name);
+        _ = try core.auto_update.update(&config, &site);
+    }
+
     /// Stopped and moved to its folder's `.trash`, as `publr rm` does; a single site's own
     /// entry goes off the list with it.
     /// The site `name` renamed `new_name`: its folder moved, a running server restarted, as

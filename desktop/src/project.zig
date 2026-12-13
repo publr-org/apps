@@ -118,8 +118,6 @@ pub const Target = union(enum) {
     /// The folder's path to the clipboard, to open it in Terminal.
     copy_path,
     /// An app card's Edit (its name and path) and Remove.
-    edit_app: usize,
-    remove_app: usize,
     /// Advanced, at the details' foot: fold or unfold it.
     advanced,
     /// Under Advanced: a build of Publr for this project, or its own version again.
@@ -356,29 +354,6 @@ fn cardWidth(s: State) f32 {
 
 fn cardHeight(s: State) f32 {
     return cardWidth(s) * card_thumb_ratio + card_body + card_foot;
-}
-
-/// A card's foot: Remove at its right end, Edit before it.
-fn appRemoveRect(s: State, u: *ui.Ui, k: usize) ui.Rect {
-    const r = cardRect(s, k);
-    const w = u.measure(translated("Remove"), foot_text) + 16;
-    return .{
-        .x = r.x + r.w - 10 - w,
-        .y = r.y + r.h - card_foot,
-        .w = w,
-        .h = card_foot,
-    };
-}
-
-fn appEditRect(s: State, u: *ui.Ui, k: usize) ui.Rect {
-    const remove = appRemoveRect(s, u, k);
-    const w = u.measure(translated("Edit"), foot_text) + 16;
-    return .{
-        .x = remove.x - w,
-        .y = remove.y,
-        .w = w,
-        .h = remove.h,
-    };
 }
 
 const foot_text: ui.TextStyle = .{
@@ -698,8 +673,6 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
     }
     if (cardsShown(s) == 0 and empty.hit(u, emptyAppsRect(s, u), emptyApps(s), x, y)) return .apps_admin;
     for (0..s.apps.len) |k| {
-        if (appEditRect(s, u, k).contains(x, y)) return .{ .edit_app = k };
-        if (appRemoveRect(s, u, k).contains(x, y)) return .{ .remove_app = k };
         if (cardRect(s, k).contains(x, y)) return .{ .app = k };
     }
     var list: [5]Detail = undefined;
@@ -1240,14 +1213,6 @@ fn appCard(u: *ui.Ui, s: State, t: *const Theme, app: App, k: usize) !void {
     }, app.mount, .{
         .size = 12,
         .color = t.text2,
-    });
-    for ([_]struct { ui.Rect, []const u8, Target }{
-        .{ appEditRect(s, u, k), translated("Edit"), .{ .edit_app = k } },
-        .{ appRemoveRect(s, u, k), translated("Remove"), .{ .remove_app = k } },
-    }) |b| try u.text(b[0], b[1], .{
-        .size = foot_text.size,
-        .color = if (same(s.hover, b[2])) t.text else t.text2,
-        .@"align" = .center,
     });
     try u.box(r, .{
         .border = if (hovered) t.input else t.border,

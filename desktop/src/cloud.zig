@@ -1,11 +1,13 @@
 //! Publr Cloud from Desktop: signing in to the person's account (OAuth with PKCE in the
-//! browser, back to Desktop through a one-off listener on 127.0.0.1), the account token in
-//! the keychain, and the spaces and projects it lists. Network work runs off the main
+//! browser, back to Desktop through a one-off listener on 127.0.0.1), and the spaces and
+//! projects it lists. The sign-in is the `publr` command's own (`credentials`, `publr cloud
+//! login`): one for this computer, so signing in or out in either does it for both. Network work runs off the main
 //! thread; what it finds is handed back on the main thread (`changed`).
 //! The calls are Cloud's (`cloud/docs/projects.md`, "Apps signed in to an account").
 
 const std = @import("std");
 const platform = @import("platform");
+const core = @import("publr_cli");
 /// How Publr's API answers (`{ "result": … }`) and refuses (`{ "message": … }`).
 const api = @import("publr_api");
 const i18n = @import("i18n.zig");
@@ -13,8 +15,10 @@ const translated = i18n.translated;
 
 // The first-party client id Publr Cloud signs this app in as.
 const client_id = "publr-studio";
-/// Another for a Desktop with its own folder (`DESKTOP_SUPPORT_DIR`): signed in on its own.
-pub var keychain_service: []const u8 = "app.publr.desktop";
+/// What the command's credentials call an account's sign-in.
+const scope = "account";
+/// Where Desktop kept the sign-in before it shared the command's.
+const old_keychain = "app.publr.desktop";
 
 pub const Project = struct {
     name: []const u8,
@@ -49,6 +53,7 @@ pub const Status = enum {
 pub const Cloud = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    env: *const std.process.Environ.Map,
     /// The dashboard's address (`https://cloud.publr.app`, `$DESKTOP_CLOUD` to change it).
     base: []const u8,
     status: Status = .signed_out,
@@ -67,19 +72,113 @@ pub const Cloud = struct {
     problem: ?[]const u8 = null,
     changed: *const fn () void,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, base: []const u8, changed: *const fn () void) Cloud {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, base: []const u8, changed: *const fn () void) Cloud {
         var c: Cloud = .{
             .gpa = gpa,
             .io = io,
+            .env = env,
             .base = base,
             .changed = changed,
         };
         // Signed in before: list with the kept token.
-        if (platform.keychain.get(gpa, keychain_service, base)) |t| {
-            c.token = t;
-            c.status = .signed_in;
-        }
+        c.adoptKeychain();
+        _ = c.reread();
         return c;
+    }
+
+    /// The sign-in as the command keeps it, read again: true when it changed (`publr cloud
+    /// login` or `logout` in a terminal), for the caller to list and draw.
+    pub fn reread(self: *Cloud) bool {
+        if (self.busy) return false;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        // Unreadable says nothing about the sign-in: it stays as it was.
+        const kept = core.credentials.find_at(self.place(arena.allocator()), .person, self.base) catch |e| {
+            std.debug.print("desktop: credentials: {t}\n", .{e});
+            return false;
+        };
+        const site = kept orelse {
+            if (self.token == null) return false;
+            self.drop();
+            return true;
+        };
+        if (self.token) |t| if (std.mem.eql(u8, t, site.token)) return false;
+        const token = self.gpa.dupe(u8, site.token) catch return false;
+        self.drop();
+        self.token = token;
+        self.status = .signed_in;
+        self.problem = null;
+        return true;
+    }
+
+    fn place(self: *const Cloud, arena: std.mem.Allocator) core.credentials.Place {
+        return .{
+            .io = self.io,
+            .arena = arena,
+            .environ = self.env,
+        };
+    }
+
+    /// Keeps the sign-in for Desktop and the command alike.
+    fn keep(self: *Cloud, token: []const u8, email: []const u8) void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        core.credentials.put_at(self.place(arena.allocator()), .person, .{
+            .address = self.base,
+            .token = token,
+            .email = email,
+            .scope = scope,
+        }) catch |e| {
+            std.debug.print("desktop: keeping the Cloud sign-in: {t}\n", .{e});
+            self.problem = translated("The sign-in could not be saved on this Mac.");
+        };
+    }
+
+    /// The kept sign-in's email set to the account's, as just listed: the command's first admin
+    /// for new sites. A sign-in changed in a terminal meanwhile is left as it is.
+    fn noteEmail(self: *Cloud, token: []const u8, email: []const u8) void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const kept = core.credentials.find_at(self.place(arena.allocator()), .person, self.base) catch return;
+        const site = kept orelse return;
+        if (!std.mem.eql(u8, site.token, token) or std.mem.eql(u8, site.email, email)) return;
+        self.keep(token, email);
+    }
+
+    /// Forgets `token` for Desktop and the command, unless another sign-in replaced it since.
+    fn forget(self: *Cloud, token: []const u8) void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const at = self.place(arena.allocator());
+        const kept = core.credentials.find_at(at, .person, self.base) catch |e|
+            return std.debug.print("desktop: credentials: {t}\n", .{e});
+        const site = kept orelse return;
+        if (!std.mem.eql(u8, site.token, token)) return;
+        _ = core.credentials.remove_at(at, .person, self.base) catch |e|
+            std.debug.print("desktop: forgetting the Cloud sign-in: {t}\n", .{e});
+    }
+
+    /// A sign-in from before it was shared, moved out of the keychain. Only the usual Desktop's:
+    /// one started beside it with its own folders leaves it alone.
+    fn adoptKeychain(self: *Cloud) void {
+        for ([_][]const u8{ "DESKTOP_SUPPORT_DIR", "PUBLR_CONFIG", "PUBLR_CREDENTIALS" }) |name| {
+            if (self.env.get(name) != null) return;
+        }
+        const token = platform.keychain.get(self.gpa, old_keychain, self.base) orelse return;
+        defer self.gpa.free(token);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const kept = core.credentials.find_at(self.place(arena.allocator()), .person, self.base) catch return;
+        if (kept == null) self.keep(token, "");
+        if (self.problem == null) platform.keychain.remove(old_keychain, self.base);
+    }
+
+    /// Signed out here; what is kept is the caller's.
+    fn drop(self: *Cloud) void {
+        if (self.token) |t| self.gpa.free(t);
+        self.token = null;
+        self.dropListing();
+        self.status = .signed_out;
     }
 
     /// Lists the spaces and projects again (when signed in).
@@ -122,11 +221,8 @@ pub const Cloud = struct {
                 .token = token,
             }) catch {};
         }
-        platform.keychain.remove(keychain_service, self.base);
-        self.gpa.free(token);
-        self.token = null;
-        self.dropListing();
-        self.status = .signed_out;
+        self.forget(token);
+        self.drop();
     }
 
     fn dropListing(self: *Cloud) void {
@@ -169,29 +265,6 @@ pub const Cloud = struct {
         platform.spawn(Create.run, .{job}) catch return;
     }
 
-    /// Changes an app of the project `slug` on Cloud: `action` is `update` (`label` and `path`)
-    /// or `remove`.
-    pub fn manageApp(self: *Cloud, slug: []const u8, action: []const u8, app: []const u8, label: []const u8, path: []const u8, done: *const fn (problem: ?[]const u8) void) void {
-        const token = self.token orelse return done(translated("Publr Cloud could not be reached."));
-        const sent = std.json.Stringify.valueAlloc(self.gpa, .{
-            .project = slug,
-            .action = action,
-            .app = app,
-            .label = label,
-            .path = path,
-        }, .{}) catch return;
-        const job = self.gpa.create(ManageApp) catch return;
-        job.* = .{
-            .cloud = self,
-            .token = self.gpa.dupe(u8, token) catch return,
-            .sent = sent,
-            .path = "/api/cloud.manage_apps",
-            .refused = translated("Couldn\u{2019}t save the change. Check the name and path, then try again. Reserved paths such as /admin and /api cannot be used."),
-            .done = done,
-        };
-        platform.spawn(ManageApp.run, .{job}) catch return;
-    }
-
     /// Renames the project `slug` on Cloud, its address unchanged: `cloud.rename_project`, as the
     /// dashboard's Settings does. `done` gets why not, or null, on the main thread.
     pub fn renameProject(self: *Cloud, slug: []const u8, name: []const u8, done: *const fn (problem: ?[]const u8) void) void {
@@ -200,16 +273,14 @@ pub const Cloud = struct {
             .project = slug,
             .name = name,
         }, .{}) catch return;
-        const job = self.gpa.create(ManageApp) catch return;
+        const job = self.gpa.create(Rename) catch return;
         job.* = .{
             .cloud = self,
             .token = self.gpa.dupe(u8, token) catch return,
             .sent = sent,
-            .path = "/api/cloud.rename_project",
-            .refused = translated("Couldn\u{2019}t rename the project. Use 1 to 60 characters, then try again."),
             .done = done,
         };
-        platform.spawn(ManageApp.run, .{job}) catch return;
+        platform.spawn(Rename.run, .{job}) catch return;
     }
 
     /// Signs in to the project `slug` as the member, as the dashboard's `/sign-on` does: `done`
@@ -240,40 +311,31 @@ fn hostPart(address: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, h, '/')) |s| h[0..s] else h;
 }
 
-/// A change Cloud makes for the member: an app of a project changed or removed
-/// (`cloud.manage_apps`, as the dashboard's app cards do), or a project renamed
-/// (`cloud.rename_project`). `done` gets why not, or null.
-const ManageApp = struct {
+/// A project renamed on Cloud (`cloud.rename_project`). `done` gets why not, or null.
+const Rename = struct {
     cloud: *Cloud,
     token: []u8,
     /// The request, written whole on the main thread.
     sent: []u8,
-    /// The operation's route, and what is said when Cloud refuses the change.
-    path: []const u8,
-    refused: []const u8,
     problem: ?[]const u8 = null,
     done: *const fn (problem: ?[]const u8) void,
 
-    fn run(self: *ManageApp) void {
+    fn run(self: *Rename) void {
         var arena: std.heap.ArenaAllocator = .init(self.cloud.gpa);
         defer arena.deinit();
         self.problem = translated("Publr Cloud could not be reached.");
-        if (request(self.cloud.io, arena.allocator(), self.cloud.base, .POST, self.path, .{
+        if (request(self.cloud.io, arena.allocator(), self.cloud.base, .POST, "/api/cloud.rename_project", .{
             .token = self.token,
             .payload = self.sent,
             .content_type = "application/json",
         })) |reply| {
-            self.problem = switch (reply.status) {
-                .ok => null,
-                .conflict => translated("Another app already uses this path. Choose a different path."),
-                else => self.refused,
-            };
+            self.problem = if (reply.status == .ok) null else translated("Couldn\u{2019}t rename the project. Use 1 to 60 characters, then try again.");
         } else |_| {}
         platform.runOnMain(self, finish);
     }
 
     fn finish(ctx: ?*anyopaque) callconv(.c) void {
-        const self: *ManageApp = @ptrCast(@alignCast(ctx));
+        const self: *Rename = @ptrCast(@alignCast(ctx));
         const gpa = self.cloud.gpa;
         self.done(self.problem);
         gpa.free(self.sent);
@@ -429,6 +491,8 @@ const Job = struct {
     token: ?[]u8 = null,
     arena: ?std.heap.ArenaAllocator = null,
     listing: ?Listing = null,
+    /// The person's new sign-in, not the kept one listed again.
+    new: bool = false,
     /// 403 from the listing: the token was signed out elsewhere.
     signed_out: bool = false,
     problem: ?[]const u8 = null,
@@ -475,6 +539,7 @@ const Job = struct {
             };
             break :blk null;
         };
+        self.new = self.token != null;
         if (self.token != null) self.fetch();
         platform.runOnMain(self, apply);
     }
@@ -487,24 +552,26 @@ const Job = struct {
         defer gpa.destroy(self);
         c.busy = false;
         c.problem = self.problem;
-        if (self.signed_out) {
-            if (self.token) |t| gpa.free(t);
-            if (c.token) |t| gpa.free(t);
-            c.token = null;
-            platform.keychain.remove(keychain_service, c.base);
-            c.dropListing();
-            c.status = .signed_out;
+        defer if (self.token) |t| gpa.free(t);
+        const token = self.token orelse "";
+        // Signed out while the projects were being listed: the answer is no longer wanted.
+        if (!self.new and token.len > 0 and (c.token == null or !std.mem.eql(u8, c.token.?, token))) {
+            if (self.arena) |*a| a.deinit();
             return c.changed();
         }
-        if (self.token) |t| {
-            // A new sign-in, or the same token listed again.
-            if (c.token == null or !std.mem.eql(u8, c.token.?, t)) {
-                if (c.token) |old| gpa.free(old);
-                c.token = t;
-                _ = platform.keychain.set(keychain_service, c.base, t);
-                platform.activate();
-            } else gpa.free(t);
+        if (self.signed_out) {
+            c.forget(token);
+            c.drop();
+            return c.changed();
         }
+        if (self.new) {
+            const kept = gpa.dupe(u8, token) catch return;
+            if (c.token) |old| gpa.free(old);
+            c.token = kept;
+            platform.activate();
+        }
+        const email = if (self.listing) |l| l.account.email else "";
+        if (self.new) c.keep(token, email) else if (email.len > 0) c.noteEmail(token, email);
         if (self.listing) |l| {
             c.dropListing();
             c.listing = self.arena;

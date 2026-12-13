@@ -1,7 +1,7 @@
 //! Sites on servers: self-hosted Publr sites, on their owners' servers, added by address.
-//! Desktop keeps their addresses (its state file `servers`, one a line); the sign-in is the
-//! `publr` command's (`publr login <address>`, its default access), its token in the
-//! command's `credentials` beside every other sign-in, so agents in a terminal share it. The
+//! Desktop keeps no list of them: they are the sites the `publr` command is signed in to that
+//! are neither Cloud's nor on this computer (`core.elsewhere`), as `publr ls` shows them.
+//! Adding one is `publr login <address>` (its default access), signing out `publr logout`. The
 //! token lists the site's apps; it never signs a page in: the site's pages open in the
 //! person's browser, which keeps its own sign-in there. Desktop never runs, updates or
 //! changes such a site.
@@ -12,8 +12,6 @@ const core = @import("publr_cli");
 const remote = @import("remote.zig");
 const syncing = @import("sync.zig");
 
-/// The most sites kept on servers.
-pub const listed_max: u32 = 256;
 /// How long a sign-in waits for its person in the browser: core's ten minutes, and a little.
 const login_s_max: i64 = 11 * 60;
 
@@ -23,8 +21,8 @@ pub const Servers = struct {
     env: *const std.process.Environ.Map,
     /// The `publr` command Desktop carries.
     publr: []const u8,
-    /// The state file holding the addresses.
-    path: []const u8,
+    /// The Cloud dashboard, whose own sign-in and projects are not self-hosted.
+    dashboard: []const u8,
     /// Something Home shows changed.
     changed: *const fn () void,
     /// A site was added, signed in: its address, to open its admin.
@@ -33,67 +31,57 @@ pub const Servers = struct {
     no_browser: bool = false,
     /// The sites' addresses, as the command keeps them (`https://shop.example.com`).
     list: std.ArrayList([]u8) = .empty,
-    /// Which of them this computer holds a sign-in for, read with the list.
-    signed: std.ArrayList(bool) = .empty,
+    /// Being signed out of now (`publr logout` runs).
+    leaving: std.ArrayList([]u8) = .empty,
     /// A sign-in waiting in the browser now: the address typed.
     adding: ?[]u8 = null,
     /// Why the last sign-in failed, as the sheet says it; null when it did not.
     problem: ?[]u8 = null,
 
-    /// The list as it was kept, and which are signed in.
-    pub fn load(self: *Servers) void {
+    /// The self-hosted sites as the command's sign-ins have them now (`publr login` and
+    /// `logout` in a terminal change them too); true when they changed. Unreadable says
+    /// nothing about them: they stay as they were.
+    pub fn read(self: *Servers) bool {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const saved = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, arena.allocator(), .limited(64 * 1024)) catch "";
-        var lines = std.mem.tokenizeScalar(u8, saved, '\n');
-        while (lines.next()) |line| {
-            const address = std.mem.trim(u8, line, " \r\t");
-            if (address.len == 0 or self.find(address) != null) continue;
-            if (self.list.items.len == listed_max) break;
-            self.list.append(self.gpa, self.gpa.dupe(u8, address) catch return) catch return;
+        const found = core.elsewhere.self_hosted(.{
+            .io = self.io,
+            .arena = arena.allocator(),
+            .environ = self.env,
+        }, self.dashboard) catch |e| {
+            std.debug.print("desktop: self-hosted sites: {t}\n", .{e});
+            return false;
+        };
+        var count: usize = 0;
+        var same = true;
+        for (found) |site| {
+            if (self.isLeaving(site.address)) continue;
+            if (count >= self.list.items.len or !std.mem.eql(u8, self.list.items[count], site.address)) same = false;
+            count += 1;
         }
-        self.readSignIns();
+        if (same and count == self.list.items.len) return false;
+        for (self.list.items) |address| self.gpa.free(address);
+        self.list.clearRetainingCapacity();
+        for (found) |site| {
+            if (self.isLeaving(site.address)) continue;
+            const owned = self.gpa.dupe(u8, site.address) catch return true;
+            self.list.append(self.gpa, owned) catch {
+                self.gpa.free(owned);
+                return true;
+            };
+        }
+        return true;
     }
 
-    /// Which sites hold a sign-in here: read again after the command changed `credentials`.
-    pub fn readSignIns(self: *Servers) void {
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        self.signed.resize(self.gpa, self.list.items.len) catch return;
-        for (self.list.items, self.signed.items) |address, *held| {
-            held.* = remote.tokenFor(self.io, arena.allocator(), self.env, address) != null;
-        }
+    /// A sign-out of the site is under way: no longer shown, its sign-in not gone yet.
+    fn isLeaving(self: *const Servers, address: []const u8) bool {
+        for (self.leaving.items) |gone| if (sameSite(gone, address)) return true;
+        return false;
     }
 
     pub fn find(self: *const Servers, address: []const u8) ?usize {
         for (self.list.items, 0..) |held, i| if (sameSite(held, address)) return i;
         return null;
-    }
-
-    pub fn signedIn(self: *const Servers, i: usize) bool {
-        return i < self.signed.items.len and self.signed.items[i];
-    }
-
-    fn save(self: *Servers) void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.gpa);
-        for (self.list.items) |address| {
-            out.appendSlice(self.gpa, address) catch return;
-            out.append(self.gpa, '\n') catch return;
-        }
-        std.Io.Dir.cwd().writeFile(self.io, .{
-            .sub_path = self.path,
-            .data = out.items,
-        }) catch |e| std.debug.print("desktop: keeping the servers' list: {t}\n", .{e});
-    }
-
-    fn keep(self: *Servers, address: []const u8) void {
-        if (self.find(address) == null and self.list.items.len < listed_max) {
-            const owned = self.gpa.dupe(u8, address) catch return;
-            self.list.append(self.gpa, owned) catch return self.gpa.free(owned);
-            self.save();
-        }
-        self.readSignIns();
     }
 
     /// Signs this computer in to the site at `typed` (an address as the person typed it): the
@@ -128,14 +116,21 @@ pub const Servers = struct {
             .command = .logout,
             .address = self.gpa.dupe(u8, self.list.items[i]) catch return self.gpa.destroy(job),
         };
-        self.gpa.free(self.list.orderedRemove(i));
-        if (i < self.signed.items.len) _ = self.signed.orderedRemove(i);
-        self.save();
+        self.leaving.append(self.gpa, self.list.orderedRemove(i)) catch {};
         platform.spawn(Job.run, .{job}) catch {
+            self.left(job.address);
             self.gpa.free(job.address);
             self.gpa.destroy(job);
         };
         self.changed();
+    }
+
+    fn left(self: *Servers, address: []const u8) void {
+        for (self.leaving.items, 0..) |gone, i| if (sameSite(gone, address)) {
+            self.gpa.free(self.leaving.orderedRemove(i));
+            break;
+        };
+        _ = self.read();
     }
 
     pub fn clearProblem(self: *Servers) void {
@@ -284,7 +279,7 @@ const Job = struct {
             .login => {
                 s.stopAdding();
                 if (job.ok) {
-                    s.keep(job.result);
+                    _ = s.read();
                     s.added(job.result);
                 } else {
                     s.clearProblem();
@@ -293,7 +288,7 @@ const Job = struct {
                 s.changed();
             },
             .logout => {
-                s.readSignIns();
+                s.left(job.address);
                 s.changed();
             },
         }

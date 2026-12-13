@@ -57,6 +57,8 @@ writes the template for translators. Settings › Language: Desktop's own (the M
 default) and the one new projects start in (`publr config language`).
 
 `DESKTOP_SUPPORT_DIR` keeps Desktop's own things in another folder; with `PUBLR_CONFIG`
-and `DESKTOP_BRIDGE_PORT` it starts fresh beside the usual Desktop (the welcome included), signed in to Cloud on its own.
+and `DESKTOP_BRIDGE_PORT` it starts fresh beside the usual Desktop (the welcome included),
+signed in to Cloud on its own: the Cloud sign-in is the command's, kept in its `credentials`
+beside `config.zon`, one for Desktop and the terminal.
 `SELF_TEST=1` prints the window's number for `screencapture -o -l<number>`. The tabs open
 at quit are reopened at the next start (`~/Library/Application Support/Publr Desktop`).

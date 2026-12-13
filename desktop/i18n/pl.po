@@ -53,6 +53,9 @@ msgstr "Logowanie trwało zbyt długo. Spróbuj ponownie."
 msgid "Signing in to Publr Cloud did not work."
 msgstr "Nie udało się zalogować do Publr Cloud."
 
+msgid "The sign-in could not be saved on this Mac."
+msgstr "Nie udało się zapisać logowania na tym Macu."
+
 msgid "Signed in to Publr Desktop"
 msgstr "Zalogowano w Publr Desktop"
 
@@ -645,41 +648,8 @@ msgstr "Kopiuj ustawienia"
 msgid "Project home"
 msgstr "Strona projektu"
 
-msgid "Another app already uses this path. Choose a different path."
-msgstr "Inna aplikacja używa już tej ścieżki. Wybierz inną."
-
-msgid "Couldn’t save the change. Check the name and path, then try again. Reserved paths such as /admin and /api cannot be used."
-msgstr "Nie udało się zapisać zmiany. Sprawdź nazwę i ścieżkę, i spróbuj ponownie. Zarezerwowanych ścieżek, takich jak /admin i /api, nie można użyć."
-
-msgid "App name"
-msgstr "Nazwa aplikacji"
-
-msgid "URL path"
-msgstr "Ścieżka URL"
-
-msgid "Changing the path changes the app’s address. Its content stays in place."
-msgstr "Zmiana ścieżki zmienia adres aplikacji. Jej treść zostaje na miejscu."
-
-msgid "Edit app"
-msgstr "Edytuj aplikację"
-
-msgid "Save app"
-msgstr "Zapisz aplikację"
-
-msgid "Remove {app}?"
-msgstr "Usunąć {app}?"
-
-msgid "The app will go offline. Its files are archived and its content is kept."
-msgstr "Aplikacja przestanie działać. Jej pliki trafią do archiwum, a treść zostanie zachowana."
-
-msgid "Remove app"
-msgstr "Usuń aplikację"
-
 msgid "Saving…"
 msgstr "Zapisywanie…"
-
-msgid "The change could not be saved."
-msgstr "Nie udało się zapisać zmiany."
 
 msgid "Project name"
 msgstr "Nazwa projektu"
@@ -695,9 +665,6 @@ msgstr "Nadaj mu nazwę. Aplikacje dodasz, gdy już powstanie."
 
 msgid "The six characters at the end keep every address unique. Made from the name when left empty."
 msgstr "Sześć znaków na końcu sprawia, że każdy adres jest unikalny. Puste powstaje z nazwy projektu."
-
-msgid "Edit"
-msgstr "Edytuj"
 
 msgid "{reason}. Desktop backs it up, moves it to Publr {version}, the release Cloud runs, and starts it again."
 msgstr "{reason}. Desktop zrobi kopię zapasową, przeniesie go na Publr {version}, wersję, na której działa Cloud, i uruchomi go ponownie."

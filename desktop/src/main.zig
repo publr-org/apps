@@ -29,7 +29,6 @@ const terminal_bridge = @import("bridge/server.zig");
 const links = @import("links.zig");
 const ai_tools = @import("ai_tools.zig");
 const i18n = @import("i18n.zig");
-const apps_edit = @import("apps_edit.zig");
 const translated = i18n.translated;
 const translated_count = i18n.translated_count;
 const fill = i18n.fill;
@@ -194,10 +193,6 @@ var open_sheet: ?enum {
     welcome,
     /// Settings' language: Desktop's own, or new projects' (`language_of`).
     language,
-    /// An app's name and path, from its card's Edit.
-    edit_app,
-    /// An app's removal, from its card's Remove.
-    remove_app,
     /// A project's new name, from its menu's Rename.
     rename,
     /// Update, or Make Cloud compatible: a site moved to the Publr Cloud runs.
@@ -207,11 +202,6 @@ var open_sheet: ?enum {
     /// Add site: a site on a server, by its address.
     add_server,
 } = null;
-/// The project tab and the app the app sheets are for.
-var app_tab: usize = 0;
-var app_index: usize = 0;
-var app_label_field: ui.TextField = undefined;
-var app_path_field: ui.TextField = undefined;
 /// What the rename sheet renames: a project on Cloud (its slug; a folder linked to it is
 /// renamed there), or a site only on this Mac (its folder's name). Owned by `gpa`.
 var rename_target: union(enum) {
@@ -349,28 +339,25 @@ pub fn main(init: std.process.Init) !void {
     tools.check();
     name_field = .init(gpa);
     slug_field = .init(gpa);
-    app_label_field = .init(gpa);
-    app_path_field = .init(gpa);
     rename_field = .init(gpa);
     address_field = .init(gpa);
     server_field = .init(gpa);
     admin_field = .init(gpa);
     project_field = .init(gpa);
-    if (env.get("DESKTOP_SUPPORT_DIR") != null) @import("cloud.zig").keychain_service = "app.publr.desktop.own";
-    cloud = .init(gpa, io, env.get("DESKTOP_CLOUD") orelse "https://cloud.publr.app", cloudChanged);
+    adoptUpdatesChoice();
+    cloud = .init(gpa, io, env, env.get("DESKTOP_CLOUD") orelse core.cloud_login.dashboard_of(env), cloudChanged);
     cloud.no_browser = env.get("DESKTOP_NO_BROWSER") != null;
-    var servers_path: [1024]u8 = undefined;
     servers = .{
         .gpa = gpa,
         .io = io,
         .env = env,
         .publr = sites.command_path,
-        .path = gpa.dupe(u8, statePath(&servers_path, "servers")) catch "",
+        .dashboard = cloud.base,
         .changed = serversChanged,
         .added = serverAdded,
         .no_browser = cloud.no_browser,
     };
-    servers.load();
+    _ = servers.read();
     cloud.refresh();
     updater = .{
         .gpa = gpa,
@@ -451,6 +438,8 @@ pub fn main(init: std.process.Init) !void {
             server_field.set(if (auto) arg[0 .. arg.len - ":auto".len] else arg);
             if (auto) servers.add(server_field.value());
         }
+        // `project:<site>`: the site's page open, as a click on its card opens it.
+        if (std.mem.startsWith(u8, o, "project:")) openLocal(arg);
         // `menu:<site>`: the site card's menu open, as a right click opens it.
         if (std.mem.startsWith(u8, o, "menu")) {
             if (sites.find(arg) != null) menu = .{
@@ -1284,6 +1273,7 @@ fn onEvent(_: ?*anyopaque, win: *platform.Window, event: platform.Event) void {
         tools.check();
         freshenSites();
         checkThumbs();
+        readShared();
         redrawAll();
     }
     if (open_sheet != null) switch (event) {
@@ -1547,148 +1537,6 @@ fn openProjectTab(name: []const u8, folder: []const u8, live: []const u8, space:
     showTab(tabs.items.len - 1);
 }
 
-// An app's Edit and Remove, from its card: on this Mac its folder changes and its server
-// loads the apps again; on Cloud, Cloud does it, as the dashboard's cards do.
-
-fn openAppSheet(tab: usize, k: usize, which: @TypeOf(open_sheet)) void {
-    const pt = tabs.items[tab].project;
-    if (k >= pt.apps.len) return;
-    app_tab = tab;
-    app_index = k;
-    app_label_field.set(pt.apps[k].label);
-    app_path_field.set(pt.apps[k].mount);
-    open_sheet = which;
-    sheet_focus = 0;
-    sheet_error = null;
-    sheet_busy = null;
-    sheet_hover = .none;
-    window.setTextInput(which == .edit_app);
-    redrawAll();
-}
-
-fn sheetApp() ?struct { *ProjectTab, project.App } {
-    if (app_tab >= tabs.items.len) return null;
-    const pt = tabs.items[app_tab].project;
-    if (app_index >= pt.apps.len) return null;
-    return .{ pt, pt.apps[app_index] };
-}
-
-fn editAppState(fields: *[2]sheet.Field) sheet.State {
-    const size = window.size();
-    fields[0] = .{
-        .label = translated("App name"),
-        .field = &app_label_field,
-        .note = if (sheet_error) |e| .{
-            .text = e,
-            .kind = .bad,
-        } else null,
-    };
-    fields[1] = .{
-        .label = translated("URL path"),
-        .field = &app_path_field,
-        .note = .{
-            .text = translated("Changing the path changes the app\u{2019}s address. Its content stays in place."),
-        },
-    };
-    return .{
-        .title = translated("Edit app"),
-        .description = "",
-        .fields = fields[0..2],
-        .primary = translated("Save app"),
-        .primary_enabled = std.mem.trim(u8, app_label_field.value(), " ").len > 0 and app_path_field.value().len > 0,
-        .busy = sheet_busy,
-        .hover = sheet_hover,
-        .window_width = @floatCast(size.w),
-        .window_height = @floatCast(size.h),
-    };
-}
-
-fn removeAppState() sheet.State {
-    const size = window.size();
-    const label = if (sheetApp()) |found| found[1].label else "";
-    return .{
-        .title = filled(frame_arena.allocator(), translated("Remove {app}?"), .{
-            .app = label,
-        }) catch "",
-        .description = sheet_error orelse translated("The app will go offline. Its files are archived and its content is kept."),
-        .fields = &.{},
-        .primary = translated("Remove app"),
-        .primary_enabled = true,
-        .busy = sheet_busy,
-        .hover = sheet_hover,
-        .window_width = @floatCast(size.w),
-        .window_height = @floatCast(size.h),
-    };
-}
-
-fn saveApp() void {
-    changeApp("update");
-}
-
-fn removeApp() void {
-    changeApp("remove");
-}
-
-fn changeApp(action: []const u8) void {
-    if (sheet_busy != null) return;
-    const found = sheetApp() orelse return closeSheet();
-    const pt = found[0];
-    const app = found[1];
-    const remove = std.mem.eql(u8, action, "remove");
-    const label = std.mem.trim(u8, app_label_field.value(), " ");
-    const path = std.mem.trim(u8, app_path_field.value(), " ");
-    if (pt.folder.len == 0) {
-        sheet_busy = translated("Saving\u{2026}");
-        redrawAll();
-        return cloud.manageApp(syncing.slugOf(pt.live), action, app.name, label, path, appChangedOnCloud);
-    }
-    var db: [512]u8 = undefined;
-    const folder = siteDir(&db, pt.folder);
-    const done = if (remove) apps_edit.remove(io, gpa, folder, app.name) else apps_edit.update(io, gpa, folder, app.name, label, path);
-    done catch |e| {
-        sheet_error = switch (e) {
-            error.Conflict => translated("Another app already uses this path. Choose a different path."),
-            error.Invalid => translated("Couldn\u{2019}t save the change. Check the name and path, then try again. Reserved paths such as /admin and /api cannot be used."),
-            else => translated("The change could not be saved."),
-        };
-        return redrawAll();
-    };
-    // The running server loads the apps again; the card shows them as they are now.
-    const folder_copy = gpa.dupe(u8, folder) catch "";
-    platform.spawn(loadApps, .{folder_copy}) catch {};
-    const s = sites.find(pt.folder);
-    const base = if (pt.live.len > 0) pt.live else if (s) |found_site| found_site.address else "";
-    pt.apps = project.readApps(io, pt.arena.allocator(), folder, base);
-    takeAppThumbs(pt.folder, pt.apps);
-    closeSheet();
-}
-
-/// `publr apps load` in the project's folder, off the main thread.
-fn loadApps(folder: []const u8) void {
-    defer gpa.free(folder);
-    if (folder.len == 0) return;
-    const result = std.process.run(gpa, io, .{
-        .argv = &.{ sites.command_path, "--as-admin", "apps", "load" },
-        .cwd = .{
-            .path = folder,
-        },
-        .environ_map = env_map,
-    }) catch return;
-    if (result.term != .exited or result.term.exited != 0) std.debug.print("desktop: apps load in {s}: {s}\n", .{ folder, result.stderr });
-    gpa.free(result.stdout);
-    gpa.free(result.stderr);
-}
-
-fn appChangedOnCloud(problem: ?[]const u8) void {
-    sheet_busy = null;
-    if (problem) |pr| {
-        sheet_error = pr;
-        return redrawAll();
-    }
-    if (sheetApp()) |found| startRemote(.apps, found[0].live, "");
-    closeSheet();
-}
-
 // A project's Rename: one on Cloud (or a folder linked to it) is renamed on Cloud, its address
 // unchanged, and reads its new name from there; a site only on this Mac takes the new name as
 // its folder's, as `publr rename` does.
@@ -1946,8 +1794,30 @@ fn takeRunningThumbs() void {
     for (runningThumbs(arena.allocator())) |w| thumbs.take(w.name, w.address);
 }
 
+/// Every few seconds (`Thumbs.poll`). The command's changes show behind another window too: a
+/// terminal beside Desktop is where they are made.
 fn pollThumbs() void {
     if (focused) checkThumbs();
+    readShared();
+}
+
+/// What the `publr` command may have changed meanwhile: the Cloud sign-in (`publr cloud login`,
+/// `logout`), the self-hosted sites (`publr login`, `logout`) and, on the Settings page, the settings (`publr config`).
+fn readShared() void {
+    if (cloud.reread()) {
+        cloud.refresh();
+        cloudChanged();
+    }
+    // An open menu names its site by its place in the list: the list waits for it to close.
+    if (menu == null and servers.read()) {
+        syncTabs();
+        takeServerThumbs();
+        redrawAll();
+    }
+    if (view == .settings and open_sheet == null) {
+        loadSettings();
+        redrawAll();
+    }
 }
 
 fn projectTabOf(folder: []const u8, live: []const u8) ?usize {
@@ -2161,20 +2031,20 @@ fn addServer(a: std.mem.Allocator, i: usize) void {
     var nb: [256]u8 = undefined;
     const thumb = if (thumbs.key(&kb, serverThumbName(&nb, address))) |key| a.dupe(u8, key) catch null else null;
     const host = servers_module.hostOf(address);
-    var detail: []const u8 = if (servers.signedIn(i)) host else translated("Signed out");
+    var detail: []const u8 = host;
     var waiting = false;
     if (serverCopy(address)) |s| {
         var db: [512]u8 = undefined;
         syncing.check(s.name, siteDir(&db, s.name), s.live, nowMs(), false);
         const state = syncing.stateOf(s.name) orelse .checking;
         waiting = state == .waiting and syncing.reviewOf(s.name) != null;
-        if (servers.signedIn(i)) detail = sharedDetail(s, state, a.alloc(u8, 128) catch return);
+        detail = sharedDetail(s, state, a.alloc(u8, 128) catch return);
     }
     items.append(gpa, .{
         .name = host,
         .detail = detail,
         .kind = .server,
-        .running = servers.signedIn(i),
+        .running = true,
         .changed = waiting,
         .thumb = thumb,
     }) catch return;
@@ -2900,8 +2770,6 @@ fn adminProblem(email: []const u8) ?[]const u8 {
 fn sheetState(fields: *[2]sheet.Field) sheet.State {
     if (open_sheet == .admin) return adminState(fields);
     if (open_sheet == .language) return languageState();
-    if (open_sheet == .edit_app) return editAppState(fields);
-    if (open_sheet == .remove_app) return removeAppState();
     if (open_sheet == .rename) return renameState(fields);
     if (open_sheet == .deploy) return deployState(fields);
     if (open_sheet == .upgrade) return upgradeState();
@@ -2986,7 +2854,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
             .primary => primaryAction(),
             .cancel => closeSheet(),
             .link => platform.openInBrowser(accounts_docs),
-            .field => |i| if (open_sheet == .new_project or open_sheet == .edit_app) {
+            .field => |i| if (open_sheet == .new_project) {
                 sheet_focus = i;
                 redrawAll();
             },
@@ -3004,7 +2872,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
         .text_command => |c| switch (c) {
             .enter => primaryAction(),
             .escape => if (sheet_busy == null) closeSheet(),
-            .tab, .backtab => if (open_sheet == .new_project or open_sheet == .edit_app) {
+            .tab, .backtab => if (open_sheet == .new_project) {
                 sheet_focus = 1 - sheet_focus;
                 redrawAll();
             },
@@ -3020,14 +2888,13 @@ fn sheetField() *ui.TextField {
     if (open_sheet == .add_server) return &server_field;
     if (open_sheet == .admin) return &admin_field;
     if (open_sheet == .new_project and sheet_focus == 1) return &slug_field;
-    if (open_sheet == .edit_app) return if (sheet_focus == 1) &app_path_field else &app_label_field;
     if (open_sheet == .rename) return &rename_field;
     return &name_field;
 }
 
 /// The sheet takes typing (the welcome sheet has no field).
 fn sheetTypes() bool {
-    return open_sheet != .welcome and open_sheet != .language and open_sheet != .remove_app and open_sheet != .notice and sheet_busy == null and !(open_sheet == .add_server and servers.adding != null);
+    return open_sheet != .welcome and open_sheet != .language and open_sheet != .notice and sheet_busy == null and !(open_sheet == .add_server and servers.adding != null);
 }
 
 fn fieldChanged() void {
@@ -3049,8 +2916,6 @@ fn primaryAction() void {
         .new_project => if (new_where == .cloud and cloudOffered()) createProject() else createSite(),
         .admin => saveAdmin(),
         .language => saveLanguage(),
-        .edit_app => saveApp(),
-        .remove_app => removeApp(),
         .rename => saveRename(),
         // The welcome stays until the browser answers: signed in closes it, a no is said on it.
         .welcome => if (cloud.status == .signed_out) {
@@ -3302,22 +3167,43 @@ fn standingsDone(_: ?*anyopaque) callconv(.c) void {
 }
 
 /// Whether projects on this Mac update to the Publr Cloud runs by themselves: yes unless
-/// turned off in Settings (`auto-update` in Desktop's support folder says `off`).
+/// turned off, here or with `publr config auto-update off`. Read with the settings.
 fn projectsUpdate() bool {
-    var pb: [1024]u8 = undefined;
-    const path = std.fmt.bufPrint(&pb, "{s}/auto-update", .{support_dir}) catch return true;
-    var buf: [8]u8 = undefined;
-    const said = Io.Dir.cwd().readFile(io, path, &buf) catch return true;
-    return !std.mem.eql(u8, std.mem.trim(u8, said, " \n"), "off");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // Unreadable: nothing is updated on a guess.
+    const config = core.Config.load(io, arena.allocator(), env_map) catch return false;
+    return config.auto_update orelse true;
 }
 
 fn setProjectsUpdate(on: bool) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var config = core.Config.load(io, arena.allocator(), env_map) catch |e| return settingsUnsaved(e);
+    config.auto_update = on;
+    config.save() catch |e| return settingsUnsaved(e);
+}
+
+fn settingsUnsaved(e: anyerror) void {
+    std.debug.print("desktop: settings: {t}\n", .{e});
+    settings_problem = translated("The setting could not be saved.");
+}
+
+/// The choice as Desktop kept it before the command shared it (`auto-update` in its own
+/// folder): an `off` is carried over once, so nobody's projects update against it.
+fn adoptUpdatesChoice() void {
     var pb: [1024]u8 = undefined;
-    const path = std.fmt.bufPrint(&pb, "{s}/auto-update", .{support_dir}) catch return;
-    Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = if (on) "on\n" else "off\n",
-    }) catch {};
+    const path = statePath(&pb, "auto-update");
+    var buf: [8]u8 = undefined;
+    const said = Io.Dir.cwd().readFile(io, path, &buf) catch return;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var config = core.Config.load(io, arena.allocator(), env_map) catch return;
+    if (config.auto_update == null and std.mem.eql(u8, std.mem.trim(u8, said, " \n"), "off")) {
+        config.auto_update = false;
+        config.save() catch return;
+    }
+    Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
 /// Projects on this Mac behind the Publr Cloud runs, moved to it one at a time off the main
@@ -3354,7 +3240,7 @@ const AutoUpdate = struct {
 
     fn run(self: *AutoUpdate) void {
         for (self.names.items) |name| {
-            const problem: []const u8 = if (sites.upgrade(name, false)) "" else |e| upgradeProblem(e);
+            const problem: []const u8 = if (sites.autoUpdate(name)) "" else |e| upgradeProblem(e);
             self.why.append(gpa, problem) catch {};
         }
         platform.runOnMain(self, done);
@@ -3836,8 +3722,6 @@ fn clickProject(i: usize, target: project.Target) void {
             copyPath(pt.folder);
             pt.copied = true;
         },
-        .edit_app => |k| openAppSheet(i, k, .edit_app),
-        .remove_app => |k| openAppSheet(i, k, .remove_app),
         .advanced => pt.advanced = !pt.advanced,
         .choose_build => choosePublr(pt.folder, false),
         .use_pin => choosePublr(pt.folder, true),
@@ -4620,7 +4504,6 @@ test {
     _ = servers_module;
     _ = settings;
     _ = i18n;
-    _ = apps_edit;
     _ = handoff;
     _ = links;
     _ = terminal_bridge;
