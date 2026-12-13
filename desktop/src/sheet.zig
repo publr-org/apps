@@ -88,6 +88,8 @@ pub const State = struct {
     primary_enabled: bool,
     /// Empty for Cancel, in the language spoken now (`secondaryLabel`).
     secondary: []const u8 = "",
+    /// A notice: only the main button, nothing to cancel.
+    notice: bool = false,
     /// Shown instead of the buttons while the work runs ("Making the site…").
     busy: ?[]const u8 = null,
     hover: Target,
@@ -200,7 +202,7 @@ pub fn hit(given: State, u: *ui.Ui, x: f64, y: f64) Target {
     const s = measured(given, u);
     if (s.busy == null) {
         if (buttonRect(s, u, .primary).contains(x, y)) return .primary;
-        if (buttonRect(s, u, .cancel).contains(x, y)) return .cancel;
+        if (!s.notice and buttonRect(s, u, .cancel).contains(x, y)) return .cancel;
         if (s.link.len > 0 and linkRect(s, u).contains(x, y)) return .link;
         if (s.choice) |c| for (0..c.options.len) |i| {
             if (optionRect(s, i).contains(x, y)) return .{ .option = i };
@@ -337,18 +339,20 @@ pub fn draw(u: *ui.Ui, given: State, t: *const Theme, focus: ?usize, window: *pl
         });
         return;
     }
-    const c = buttonRect(s, u, .cancel);
-    try u.box(c, .{
-        .fill = if (std.meta.eql(s.hover, Target.cancel)) t.hover else t.bg,
-        .border = t.input,
-        .radius = 8,
-    });
-    try u.text(c, secondaryLabel(s), .{
-        .size = button_text.size,
-        .weight = button_text.weight,
-        .color = t.text,
-        .@"align" = .center,
-    });
+    if (!s.notice) {
+        const c = buttonRect(s, u, .cancel);
+        try u.box(c, .{
+            .fill = if (std.meta.eql(s.hover, Target.cancel)) t.hover else t.bg,
+            .border = t.input,
+            .radius = 8,
+        });
+        try u.text(c, secondaryLabel(s), .{
+            .size = button_text.size,
+            .weight = button_text.weight,
+            .color = t.text,
+            .@"align" = .center,
+        });
+    }
     const pr = buttonRect(s, u, .primary);
     var fill = t.primary;
     if (!s.primary_enabled) fill.a = 0.35 else if (std.meta.eql(s.hover, Target.primary)) fill.a = 0.86;

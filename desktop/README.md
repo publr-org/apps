@@ -32,13 +32,13 @@ folder on Home. Desktop starts, stops and removes them, makes new ones and signs
 admins through the same core; the first run takes over `~/publr-sites` as the command does.
 It carries the command beside its executable (`Contents/MacOS/publr`, `zig-out/bin/publr`)
 and runs it for sync and deploy (`pull`, `push`, `login --sign-on`, `pack`); `$DESKTOP_PUBLR`
-or the PATH's `publr` when that is missing. `$PUBLR_CONFIG` points at another config (tests).
+when that is missing, never another `publr` on the PATH. `$PUBLR_CONFIG` points at another config (tests).
 `publr://open?folder=<folder>` opens that site's tab (`publr desktop`, `open`, `new`). Settings: the default folder,
 other folders, the default account email and the AI tools (Claude Code, Codex, Cursor) with
 Publr added to them by `publr setup <tool>` (`src/ai_tools.zig`), also the welcome's last
 step. Each start puts the command it carries on
 the PATH, as `cli/install.sh` does (`src/command_line.zig`): `~/.local/bin/publr` a link to it,
-that folder added to `~/.zshrc` or `~/.bashrc` once; a `publr` file already there is kept.
+that folder added to `~/.zshrc` or `~/.bashrc` once; a copy of the command already there is replaced.
 
 The Publr Chrome extension's side-panel terminal runs on Desktop: while it is open, a
 WebSocket bridge on `ws://127.0.0.1:7342/pty` gives the extension a login shell on a real

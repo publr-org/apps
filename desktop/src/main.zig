@@ -2853,7 +2853,7 @@ fn sheetEvent(win: *platform.Window, event: platform.Event) void {
         .mouse_down => |m| switch (sheet.hit(sheetState(&fields), u, m.x, m.y)) {
             .primary => primaryAction(),
             .cancel => closeSheet(),
-            .link => platform.openInBrowser(accounts_docs),
+            .link => if (open_sheet == .upgrade) upgradeAnyway() else platform.openInBrowser(accounts_docs),
             .field => |i| if (open_sheet == .new_project) {
                 sheet_focus = i;
                 redrawAll();
@@ -2948,6 +2948,13 @@ var upgrade_said: []u8 = "";
 /// The plan is known; pressing the button agrees to what it keeps aside.
 var upgrade_planned = false;
 var upgrade_left_out = false;
+/// The release the plan moves it to (owned).
+var upgrade_to: []u8 = "";
+/// The release's check of a copy found what would stop working: the work to do first, for an
+/// agent (owned). The button copies it; `upgrade_passable` offers to update all the same.
+var upgrade_prompt: []u8 = "";
+var upgrade_passable = false;
+var upgrade_copied = false;
 /// Every site measured against Cloud again: when, and whether it runs now.
 var standings_checked_ms: i64 = 0;
 var standings_running = false;
@@ -2961,6 +2968,7 @@ fn openUpgrade(name: []const u8) void {
     upgrade_said = "";
     upgrade_planned = false;
     upgrade_left_out = false;
+    forgetStops();
     open_sheet = .upgrade;
     sheet_error = null;
     sheet_error_listing = false;
@@ -2969,12 +2977,37 @@ fn openUpgrade(name: []const u8) void {
     startUpgradeJob(.plan, false);
 }
 
+/// The sheet's button: the update, or, when something would stop working, its prompt copied.
 fn startUpgrade() void {
     if (!upgrade_planned or sheet_busy != null) return;
+    if (upgrade_prompt.len > 0) {
+        platform.setClipboardText(upgrade_prompt);
+        upgrade_copied = true;
+        return redrawAll();
+    }
+    runUpgrade();
+}
+
+/// The sheet's link: the update with what the check found would stop working.
+fn upgradeAnyway() void {
+    if (!upgrade_planned or !upgrade_passable or sheet_busy != null) return;
+    runUpgrade();
+}
+
+fn runUpgrade() void {
     sheet_error = null;
     sheet_busy = translated("Updating\u{2026}");
     redrawAll();
     startUpgradeJob(.run, upgrade_left_out);
+}
+
+fn forgetStops() void {
+    if (upgrade_to.len > 0) gpa.free(upgrade_to);
+    upgrade_to = "";
+    if (upgrade_prompt.len > 0) gpa.free(upgrade_prompt);
+    upgrade_prompt = "";
+    upgrade_passable = false;
+    upgrade_copied = false;
 }
 
 fn startUpgradeJob(mode: UpgradeJob.Mode, accept: bool) void {
@@ -2983,6 +3016,7 @@ fn startUpgradeJob(mode: UpgradeJob.Mode, accept: bool) void {
         .name = gpa.dupe(u8, upgrade_site) catch return gpa.destroy(job),
         .mode = mode,
         .accept = accept,
+        .anyway = upgrade_passable,
     };
     platform.spawn(UpgradeJob.run, .{job}) catch {
         gpa.free(job.name);
@@ -2992,13 +3026,21 @@ fn startUpgradeJob(mode: UpgradeJob.Mode, accept: bool) void {
 }
 
 const core_compat = @import("publr_cli").compat;
+const core_check = @import("publr_cli").site_check;
 
 const UpgradeJob = struct {
     name: []u8,
     mode: Mode,
     accept: bool,
+    /// What would stop working was shown, and the person updates all the same.
+    anyway: bool = false,
     /// The plan in words, owned; handed to the sheet.
     said: []u8 = "",
+    /// The release, and the work to do first when something would stop working; both owned and
+    /// handed to the sheet.
+    to: []u8 = "",
+    prompt: []u8 = "",
+    passable: bool = false,
     left_out: bool = false,
     problem: ?[]const u8 = null,
 
@@ -3007,7 +3049,10 @@ const UpgradeJob = struct {
     fn run(self: *UpgradeJob) void {
         switch (self.mode) {
             .plan => self.plan(),
-            .run => sites.upgrade(self.name, self.accept) catch |e| {
+            .run => sites.upgrade(self.name, .{
+                .accept_left_out = self.accept,
+                .anyway = self.anyway,
+            }) catch |e| {
                 self.problem = upgradeProblem(e);
             },
         }
@@ -3033,8 +3078,43 @@ const UpgradeJob = struct {
             }
             text.append(a, '.') catch {};
         }
+        self.to = gpa.dupe(u8, found.to) catch "";
+        if (sites.checkUpgrade(a, self.name, found) catch |e| {
+            self.problem = upgradeProblem(e);
+            return;
+        }) |report| if (!report.ok) {
+            self.prompt = gpa.dupe(u8, report.prompt) catch "";
+            self.passable = report.passable();
+            stopsWords(a, &text, report) catch {};
+        };
         self.said = gpa.dupe(u8, text.items) catch "";
         self.left_out = found.left_out.len > 0;
+    }
+
+    /// What would stop working, as the sheet says it: the first few, each template once.
+    fn stopsWords(a: std.mem.Allocator, text: *std.ArrayList(u8), report: core_check.Report) !void {
+        if (text.items.len > 0) try text.append(a, ' ');
+        try text.appendSlice(a, translated("Tried on a copy, these would stop working:"));
+        var shown: u32 = 0;
+        for (report.problems, 0..) |problem, k| {
+            const repeated = for (report.problems[0..k]) |one| {
+                if (problem.file.len > 0 and std.mem.eql(u8, one.file, problem.file)) break true;
+            } else false;
+            if (repeated or shown == stops_shown_max) continue;
+            try text.appendSlice(a, if (shown == 0) " " else ", ");
+            try text.appendSlice(a, if (problem.file.len > 0) problem.file else problem.where);
+            shown += 1;
+        }
+        try text.appendSlice(a, ". ");
+        try text.appendSlice(a, translated("Your project is unchanged. Give the prompt to the agent that builds it, then update again."));
+    }
+
+    const stops_shown_max: u32 = 4;
+
+    fn dropped(self: *UpgradeJob) void {
+        for ([_][]u8{ self.said, self.to, self.prompt }) |text| {
+            if (text.len > 0) gpa.free(text);
+        }
     }
 
     fn done(ctx: ?*anyopaque) callconv(.c) void {
@@ -3043,13 +3123,13 @@ const UpgradeJob = struct {
         defer gpa.free(self.name);
         const current = open_sheet == .upgrade and std.mem.eql(u8, self.name, upgrade_site);
         if (!current) {
-            if (self.said.len > 0) gpa.free(self.said);
+            self.dropped();
             if (self.mode == .run) checkStandings(true);
             return;
         }
         sheet_busy = null;
         if (self.problem) |p| {
-            if (self.said.len > 0) gpa.free(self.said);
+            self.dropped();
             sheet_error = p;
             return redrawAll();
         }
@@ -3058,6 +3138,10 @@ const UpgradeJob = struct {
                 if (upgrade_said.len > 0) gpa.free(upgrade_said);
                 upgrade_said = self.said;
                 upgrade_left_out = self.left_out;
+                forgetStops();
+                upgrade_to = self.to;
+                upgrade_prompt = self.prompt;
+                upgrade_passable = self.passable and self.prompt.len > 0;
                 upgrade_planned = true;
             },
             .run => {
@@ -3086,6 +3170,9 @@ fn upgradeProblem(e: anyerror) []const u8 {
         error.ChosenForAll => translated("Every project runs the Publr chosen in Settings. Choose none there, then try again."),
         error.RepairUnavailable => translated("The Publr Cloud runs can\u{2019}t repair this project yet. A later Publr release will."),
         error.RepairRefused => translated("Its database can\u{2019}t be repaired. Nothing was changed."),
+        error.WouldBreak => translated("Some plugins or pages would stop working on the new Publr, so the project stays on its release. Update it by hand to see which."),
+        error.NotChecked => translated("That Publr can\u{2019}t check whether everything in this project works on it, so the project wasn\u{2019}t updated by itself. You can update it by hand."),
+        error.CheckFailed => translated("The new Publr couldn\u{2019}t check a copy of this project. Nothing was changed."),
         error.NotStarted => translated("It didn\u{2019}t start on the new Publr, so it was put back as it was."),
         else => translated("The update didn\u{2019}t work. The project is as it was."),
     };
@@ -3096,7 +3183,7 @@ fn upgradeState() sheet.State {
     const a = frame_arena.allocator();
     const standing = if (sites.find(upgrade_site)) |s| s.standing else null;
     const local_only = standing != null and standing.?.state == .local_only;
-    const to = if (standing) |st| st.cloud else "";
+    const to = if (upgrade_to.len > 0) upgrade_to else if (standing) |st| st.cloud else "";
     const title = if (local_only) filled(a, translated("Convert {site} to a regular build"), .{
         .site = upgrade_site,
     }) catch "" else filled(a, translated("Update {site} to Publr {version}"), .{
@@ -3106,7 +3193,7 @@ fn upgradeState() sheet.State {
     const what = if (local_only) filled(a, translated("{reason}. Desktop backs it up, moves it to Publr {version}, the release Cloud runs, and starts it again."), .{
         .reason = if (standing) |st| reasonWords(a, st) else "",
         .version = to,
-    }) catch "" else filled(a, translated("It runs {runs}. Desktop backs it up, moves it to Publr {version}, the release Cloud runs, and starts it again."), .{
+    }) catch "" else filled(a, translated("It runs {runs}. Desktop backs it up, moves it to Publr {version} and starts it again."), .{
         .runs = if (standing) |st| runsWords(a, st) else "",
         .version = to,
     }) catch "";
@@ -3117,7 +3204,13 @@ fn upgradeState() sheet.State {
         .description = description,
         .description_height = @max(40, lines * 20),
         .fields = &.{},
-        .primary = if (local_only) translated("Convert") else translated("Update"),
+        .link = if (upgrade_passable and sheet_busy == null) translated("Update anyway") else "",
+        .primary = if (upgrade_prompt.len > 0)
+            (if (upgrade_copied) translated("Copied") else translated("Copy prompt"))
+        else if (local_only)
+            translated("Convert")
+        else
+            translated("Update"),
         .primary_enabled = upgrade_planned and sheet_error == null,
         .busy = sheet_busy,
         .hover = sheet_hover,
@@ -4437,6 +4530,7 @@ fn noticeState() sheet.State {
         .description = notice_text,
         .fields = &.{},
         .primary = translated("OK"),
+        .notice = true,
         .primary_enabled = true,
         .hover = sheet_hover,
         .window_width = @floatCast(size.w),

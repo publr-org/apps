@@ -67,8 +67,8 @@ pub const Sites = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    /// The `publr` command Desktop runs: beside its executable, `$DESKTOP_PUBLR`, or on the
-    /// PATH (started from the Finder there is no shell PATH, so the bundled one comes first).
+    /// The `publr` command Desktop runs: its own, beside its executable, or `$DESKTOP_PUBLR`
+    /// for a development build; never another one on the PATH.
     command_path: []const u8,
     list: std.ArrayList(Site) = .empty,
     /// The default folder, where New project puts sites.
@@ -415,16 +415,34 @@ pub const Sites = struct {
         return core.upgrade.plan(config, try locate(config, name));
     }
 
-    /// `name` moved to Cloud's release (`publr upgrade`); `accept_left_out` when the person
-    /// agreed to what the plan keeps aside. Call it off the main thread.
-    pub fn upgrade(self: *Sites, name: []const u8, accept_left_out: bool) !void {
+    /// What the release `plan` moves `name` to says of a copy of it, in `a`: every plugin
+    /// started, every page built. Null for a release from before releases had a check, and for
+    /// a site whose database is repaired first. Call it off the main thread.
+    pub fn checkUpgrade(self: *Sites, a: std.mem.Allocator, name: []const u8, plan: core.upgrade.Plan) !?core.site_check.Report {
+        if (plan.repair or !plan.needed()) return null;
+        const config = try a.create(core.Config);
+        config.* = try core.Config.load(self.io, a, self.env);
+        return core.site_check.run(config, try locate(config, name), plan.to, .{});
+    }
+
+    pub const UpgradeOptions = struct {
+        /// The person agreed to what the plan keeps aside.
+        accept_left_out: bool = false,
+        /// The person saw what would stop working and moves all the same.
+        anyway: bool = false,
+    };
+
+    /// `name` moved to the newest release its host runs (`publr upgrade`). Call it off the main
+    /// thread.
+    pub fn upgrade(self: *Sites, name: []const u8, options: UpgradeOptions) !void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const config = try core.Config.load(self.io, arena.allocator(), self.env);
         var site = try locate(&config, name);
         const chosen = try core.upgrade.plan(&config, site);
         try core.upgrade.run(&config, &site, chosen, .{
-            .accept_left_out = accept_left_out,
+            .accept_left_out = options.accept_left_out,
+            .anyway = options.anyway,
         });
     }
 
@@ -483,30 +501,20 @@ fn locate(config: *const core.Config, name: []const u8) !core.Site {
     return error.NoSuchSite;
 }
 
-/// The `publr` command for Desktop to run: beside its own executable (inside the app,
-/// `Contents/MacOS/publr`), `$DESKTOP_PUBLR`, or the first on the PATH.
+/// The `publr` command for Desktop to run: its own, beside its executable (inside the app,
+/// `Contents/MacOS/publr`), or `$DESKTOP_PUBLR` for a development build. Never another `publr`
+/// on the PATH: one command per machine, the one this Desktop carries and updates. A build with
+/// neither gets the path its own would have, and running it says the command is missing.
 pub fn commandPath(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) []const u8 {
-    const cwd = std.Io.Dir.cwd();
-    if (std.process.executableDirPathAlloc(io, gpa)) |dir| {
-        const beside = std.fs.path.join(gpa, &.{ dir, "publr" }) catch "";
-        gpa.free(dir);
-        if (beside.len > 0) {
-            if (cwd.access(io, beside, .{})) |_| return beside else |_| gpa.free(beside);
-        }
-    } else |_| {}
-    if (env.get("DESKTOP_PUBLR")) |given| return given;
-    return onPath(gpa, io, env) orelse "publr";
-}
-
-/// The first `publr` on the PATH, or null.
-pub fn onPath(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ?[]const u8 {
-    const path = env.get("PATH") orelse return null;
-    var dirs = std.mem.tokenizeScalar(u8, path, ':');
-    while (dirs.next()) |dir| {
-        const candidate = std.fs.path.join(gpa, &.{ dir, "publr" }) catch continue;
-        if (std.Io.Dir.cwd().access(io, candidate, .{})) |_| return candidate else |_| gpa.free(candidate);
+    const dir = std.process.executableDirPathAlloc(io, gpa) catch return env.get("DESKTOP_PUBLR") orelse "publr";
+    defer gpa.free(dir);
+    const beside = std.fs.path.join(gpa, &.{ dir, "publr" }) catch return env.get("DESKTOP_PUBLR") orelse "publr";
+    if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| {}
+    if (env.get("DESKTOP_PUBLR")) |given| {
+        gpa.free(beside);
+        return given;
     }
-    return null;
+    return beside;
 }
 
 /// A folder as people read it: the home folder as `~`.
