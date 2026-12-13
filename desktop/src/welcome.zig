@@ -254,7 +254,8 @@ fn toolRow(s: State, i: usize) ui.Rect {
 
 fn toolButton(s: State, u: *ui.Ui, i: usize) ?ui.Rect {
     const label = s.tools[i].button;
-    if (label.len == 0) return null;
+    // Disconnect is Settings' alone: the welcome only connects.
+    if (label.len == 0 or s.tools[i].connected) return null;
     const r = toolRow(s, i);
     const w = u.measure(label, button_text) + 32;
     return .{
@@ -840,13 +841,13 @@ fn terminalPill(s: State, u: *ui.Ui, i: usize) ui.Rect {
 
 pub fn terminalTarget(i: usize) Target {
     std.debug.assert(i < terminals_module.all.len);
-    return @enumFromInt(@intFromEnum(Target.terminal_0) + i);
+    return @fromBackingInt(@intCast(@backingInt(Target.terminal_0) + i));
 }
 
 /// The terminal a target picks, by its place in the list, or null.
 pub fn terminalOf(target: Target) ?usize {
-    const at = @intFromEnum(target);
-    const first = @intFromEnum(Target.terminal_0);
+    const at = @backingInt(target);
+    const first = @backingInt(Target.terminal_0);
     if (at < first or at >= first + terminals_module.all.len) return null;
     return at - first;
 }

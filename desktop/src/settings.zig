@@ -367,6 +367,17 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
 
 // Drawing.
 
+/// Scrolled so `tool`'s row in AI tools is in view, with the section's title above it.
+pub fn toolScroll(s: State, u: *ui.Ui, tool: ai_tools.Tool) f32 {
+    var top = s;
+    top.scroll = 0;
+    const index = for (top.tools, 0..) |one, i| {
+        if (one.tool == tool) break i;
+    } else 0;
+    const want = @min(toolsTitle(top, u), toolRow(top, u, index).y - 120);
+    return @min(maxScroll(top, u), @max(0, want - top.top - header_height - pad));
+}
+
 /// Scrolled so Updates is at the top, or as far as the page goes.
 pub fn updatesScroll(s: State, u: *ui.Ui) f32 {
     var top = s;

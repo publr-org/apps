@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const platform = @import("platform");
+const core = @import("publr_cli");
 const i18n = @import("i18n.zig");
 const translated = i18n.translated;
 
@@ -44,6 +45,8 @@ pub const Status = enum {
     missing,
     found,
     connecting,
+    /// Publr being taken out of it, and the sites here told.
+    disconnecting,
     /// Cursor asked the person to install Publr in its own window.
     in_cursor,
     connected,
@@ -76,17 +79,52 @@ pub const Tools = struct {
     shell_dirs: [all.len][]const u8 = @splat(""),
     /// The login shell is being asked.
     asking: bool = false,
+    /// The sites here are being told of a tool connected before they kept the list.
+    syncing: bool = false,
 
     /// Which tools are here and which have Publr, read again; the login shell asked again in
     /// the background.
     pub fn check(self: *Tools) void {
         self.read();
         self.askShell();
+        self.sync();
+    }
+
+    /// A tool whose own settings have Publr (connected by an older Desktop, or `publr setup`
+    /// by hand) and that the command does not list as connected: the sites here are told,
+    /// off the main thread, so it works on every one of them as Connect would.
+    fn sync(self: *Tools) void {
+        if (self.syncing) return;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const config = core.Config.load(self.io, arena.allocator(), self.env) catch return;
+        const listed = core.tool_device.connected(&config) catch return;
+        var missing: [all.len]bool = @splat(false);
+        var any = false;
+        for (all, 0..) |t, i| {
+            if (t == .other or self.status[i] != .connected) continue;
+            const named = for (listed) |one| {
+                if (std.mem.eql(u8, one, @tagName(t))) break true;
+            } else false;
+            missing[i] = !named;
+            any = any or !named;
+        }
+        if (!any) return;
+        const job = self.gpa.create(SyncJob) catch return;
+        job.* = .{
+            .tools = self,
+            .missing = missing,
+        };
+        self.syncing = true;
+        platform.spawn(SyncJob.run, .{job}) catch {
+            self.gpa.destroy(job);
+            self.syncing = false;
+        };
     }
 
     fn read(self: *Tools) void {
         for (all, 0..) |t, i| {
-            if (self.status[i] == .connecting) continue;
+            if (self.status[i] == .connecting or self.status[i] == .disconnecting) continue;
             if (t == .other) {
                 if (self.status[i] != .copied) self.status[i] = .found;
                 continue;
@@ -112,14 +150,16 @@ pub const Tools = struct {
                 .missing => translated("Not on this Mac"),
                 .found => translated("On this Mac, not connected"),
                 .connecting => translated("Connecting\u{2026}"),
+                .disconnecting => translated("Disconnecting\u{2026}"),
                 .in_cursor => translated("In Cursor, choose Install"),
-                .connected => translated("Connected"),
+                .connected => translated("Connected \u{00b7} works on every site on this Mac"),
                 .failed => translated("Couldn\u{2019}t connect. Try again."),
                 .copied => "",
             },
             .button = if (t == .other) translated("Copy settings") else switch (self.status[i]) {
                 .found, .failed => translated("Connect"),
                 .in_cursor => translated("Open Cursor again"),
+                .connected => translated("Disconnect"),
                 else => "",
             },
             .connected = self.status[i] == .connected,
@@ -146,8 +186,10 @@ pub const Tools = struct {
         return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, tool.command() }) catch null;
     }
 
-    /// Adds Publr to `tool`; the row says how it went. The other tool's settings go to the
-    /// clipboard.
+    /// The row's button: adds Publr to `tool`, or takes it out when it is connected; the row
+    /// says how it went. The other tool's settings go to the clipboard. Connecting is the one
+    /// approval for every site on this Mac (`publr setup` makes the tools' device on each);
+    /// disconnecting the last tool revokes it on every site.
     pub fn connect(self: *Tools, tool: Tool) void {
         const i = @backingInt(tool);
         if (tool == .other) {
@@ -155,12 +197,14 @@ pub const Tools = struct {
             self.status[i] = .copied;
             return;
         }
-        if (self.status[i] == .connecting or self.status[i] == .missing) return;
-        self.status[i] = .connecting;
+        if (self.status[i] == .connecting or self.status[i] == .disconnecting or self.status[i] == .missing) return;
+        const removing = self.status[i] == .connected;
+        self.status[i] = if (removing) .disconnecting else .connecting;
         const job = self.gpa.create(Job) catch return;
         job.* = .{
             .tools = self,
             .tool = tool,
+            .remove = removing,
         };
         platform.spawn(Job.run, .{job}) catch {
             self.gpa.destroy(job);
@@ -358,9 +402,39 @@ const ShellJob = struct {
     }
 };
 
+const SyncJob = struct {
+    tools: *Tools,
+    missing: [all.len]bool,
+
+    fn run(self: *SyncJob) void {
+        const t = self.tools;
+        var arena: std.heap.ArenaAllocator = .init(t.gpa);
+        defer arena.deinit();
+        if (core.Config.load(t.io, arena.allocator(), t.env)) |loaded| {
+            var config = loaded;
+            config.command = t.publr;
+            for (all, 0..) |tool, i| {
+                if (!self.missing[i]) continue;
+                _ = core.tool_device.connect(&config, @tagName(tool)) catch |e| {
+                    std.debug.print("desktop: the sites here and {t}: {t}\n", .{ tool, e });
+                };
+            }
+        } else |_| {}
+        platform.runOnMain(self, finish);
+    }
+
+    fn finish(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *SyncJob = @ptrCast(@alignCast(ctx));
+        self.tools.syncing = false;
+        self.tools.gpa.destroy(self);
+    }
+};
+
 const Job = struct {
     tools: *Tools,
     tool: Tool,
+    /// `publr setup <tool> --remove`: Disconnect.
+    remove: bool = false,
     ok: bool = false,
 
     fn run(self: *Job) void {
@@ -384,7 +458,10 @@ const Job = struct {
         });
         try env.put("PATH", path);
         const result = try std.process.run(a, t.io, .{
-            .argv = &.{ t.publr, "setup", @tagName(self.tool) },
+            .argv = if (self.remove)
+                &.{ t.publr, "setup", @tagName(self.tool), "--remove" }
+            else
+                &.{ t.publr, "setup", @tagName(self.tool) },
             .environ_map = &env,
         });
         if (result.term != .exited or result.term.exited != 0) {
@@ -399,7 +476,9 @@ const Job = struct {
         const t = self.tools;
         defer t.gpa.destroy(self);
         const i = @backingInt(self.tool);
-        t.status[i] = if (!self.ok) .failed else if (self.tool == .cursor) .in_cursor else .found;
+        t.status[i] = if (self.remove)
+            .found
+        else if (!self.ok) .failed else if (self.tool == .cursor) .in_cursor else .found;
         t.read();
         t.changed();
     }
