@@ -1447,11 +1447,25 @@ pub fn readApps(io: std.Io, arena: std.mem.Allocator, folder: []const u8, base: 
     return list.items;
 }
 
-/// An app as its `app.zon` (`text`) says, on a project at `base`.
-pub fn appOf(arena: std.mem.Allocator, name: []const u8, text: []const u8, base: []const u8) App {
+/// An app as its `app.zon` (`text`) in `folder` says, on a project at `base`.
+pub fn appOf(arena: std.mem.Allocator, folder: []const u8, text: []const u8, base: []const u8) App {
+    const Named = struct {
+        name: []const u8 = "",
+        label: []const u8 = "",
+    };
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source = arena.dupeSentinel(u8, text, 0) catch "";
+    const named: Named = std.zon.parse.fromSlice(Named, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = source,
+        .diagnostics = &diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch .{};
+    const name = if (named.name.len > 0) named.name else folder;
     return .{
         .name = name,
-        .label = field(text, ".label") orelse name,
+        .label = if (named.label.len > 0) named.label else name,
         .address = addressOf(arena, base, text),
         .mount = mountOf(arena, text),
     };
@@ -1466,7 +1480,7 @@ pub fn sortApps(apps: []App) void {
     }.before);
 }
 
-/// A string field's value in a `.zon` text (`.label = "Shop"`), as written.
+/// A string field's value in a `.zon` text (`.path = "/shop"`), as written.
 fn field(text: []const u8, name: []const u8) ?[]const u8 {
     const at = std.mem.indexOf(u8, text, name) orelse return null;
     const open = std.mem.indexOfScalarPos(u8, text, at + name.len, '"') orelse return null;
@@ -1511,5 +1525,9 @@ test "an app's address and mount come from its app.zon" {
     try std.testing.expectEqualStrings("https://docs.shop.publr.app", addressOf(a, base, ".{ .mount = .{ .subdomain = \"docs\" } }"));
     try std.testing.expectEqualStrings("/blog", mountOf(a, ".{ .mount = .{ .path = \"/blog\" } }"));
     try std.testing.expectEqualStrings("docs.", mountOf(a, ".{ .mount = .{ .subdomain = \"docs\" } }"));
-    try std.testing.expectEqualStrings("Sklep", field(".{ .name = \"site\", .label = \"Sklep\" }", ".label").?);
+    // Its own name, not its folder's, and the label as it reads, quotes and all.
+    const app = appOf(a, "shop-app", ".{ .name = \"site\", .label = \"Ada's \\\"Sklep\\\"\", .mount = .{ .path = \"/\" } }", base);
+    try std.testing.expectEqualStrings("site", app.name);
+    try std.testing.expectEqualStrings("Ada's \"Sklep\"", app.label);
+    try std.testing.expectEqualStrings("shop-app", appOf(a, "shop-app", "", base).label);
 }

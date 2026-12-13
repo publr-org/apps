@@ -450,6 +450,18 @@ pub fn main(init: std.process.Init) !void {
         }
         // `project:<site>`: the site's page open, as a click on its card opens it.
         if (std.mem.startsWith(u8, o, "project:")) openLocal(arg);
+        // `rename-app:<site>[:<name>]`: its first app's Rename open; with a name, saved (tests).
+        if (std.mem.startsWith(u8, o, "rename-app:")) {
+            const colon = std.mem.indexOfScalar(u8, arg, ':');
+            openLocal(if (colon) |c| arg[0..c] else arg);
+            if (active) |i| if (tabs.items[i].project.apps.len > 0) {
+                renameApp(tabs.items[i].project, tabs.items[i].project.apps[0]);
+                if (colon) |c| {
+                    rename_field.set(arg[c + 1 ..]);
+                    saveRename();
+                }
+            };
+        }
         // `menu:<site>`: the site card's menu open, as a right click opens it.
         if (std.mem.startsWith(u8, o, "menu")) {
             if (sites.find(arg) != null) menu = .{
