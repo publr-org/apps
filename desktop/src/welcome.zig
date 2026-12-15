@@ -81,6 +81,8 @@ pub const Target = enum {
     tool_codex,
     tool_cursor,
     tool_vscode,
+    tool_gemini,
+    tool_antigravity,
     tool_other,
     terminal_0,
     terminal_1,
@@ -131,6 +133,8 @@ pub fn toolTarget(tool: ai_tools.Tool) Target {
         .codex => .tool_codex,
         .cursor => .tool_cursor,
         .vscode => .tool_vscode,
+        .gemini => .tool_gemini,
+        .antigravity => .tool_antigravity,
         .other => .tool_other,
     };
 }
@@ -142,6 +146,8 @@ pub fn toolOf(target: Target) ?ai_tools.Tool {
         .tool_codex => .codex,
         .tool_cursor => .cursor,
         .tool_vscode => .vscode,
+        .tool_gemini => .gemini,
+        .tool_antigravity => .antigravity,
         .tool_other => .other,
         else => null,
     };

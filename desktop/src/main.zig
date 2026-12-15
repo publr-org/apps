@@ -2554,7 +2554,7 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
             .link => if (welcome_step == .build) {
                 if (building == null) closeSheet();
             } else platform.openInBrowser(if (welcome_step == .tools) ai_docs else accounts_docs),
-            .tool_claude, .tool_codex, .tool_cursor, .tool_vscode, .tool_other => |h| {
+            .tool_claude, .tool_codex, .tool_cursor, .tool_vscode, .tool_gemini, .tool_antigravity, .tool_other => |h| {
                 tools.connect(welcome.toolOf(h).?);
                 redrawAll();
             },
@@ -2587,7 +2587,10 @@ fn welcomeEvent(win: *platform.Window, event: platform.Event) void {
 
 fn showWelcomeStep(step: welcome.Step) void {
     if (step == .start) welcome_choice = null;
-    if (step == .tools) tools.check();
+    if (step == .tools) {
+        tools.check();
+        tools.markOffered();
+    }
     welcome_step = step;
     welcome_hover = .none;
     if (step == .build) loadKinds();

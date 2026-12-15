@@ -38,7 +38,7 @@ pub fn start(
             std.debug.print("desktop: handoff cursor: {t}\n", .{e});
             return false;
         },
-        .vscode, .other => false,
+        .vscode, .gemini, .antigravity, .other => false,
     };
 }
 

@@ -1,7 +1,8 @@
-//! The AI tools on this Mac that Publr works in (Claude Code, Codex, Cursor, VS Code): which
-//! are installed, which have Publr added, and adding it (`publr setup <tool>`, off the main
-//! thread); and, for any other tool, the settings to paste into it. Asked again when Desktop
-//! comes to the front, since a tool is installed, or Cursor's own Install chosen, outside it.
+//! The AI tools on this Mac that Publr works in (Claude Code, Codex, Cursor, VS Code, Gemini
+//! CLI, Antigravity): which are installed, which have Publr added, and adding it (`publr setup
+//! <tool>`, off the main thread); and, for any other tool, the settings to paste into it. Asked
+//! again when Desktop comes to the front, since a tool is installed, or Cursor's own Install
+//! chosen, outside it.
 //! A command installed where Desktop does not look (nvm, Volta) is asked of the person's login
 //! shell, as Terminal would find it.
 
@@ -16,6 +17,8 @@ pub const Tool = enum {
     codex,
     cursor,
     vscode,
+    gemini,
+    antigravity,
     /// Any other tool: its MCP settings, pasted by hand.
     other,
 
@@ -25,6 +28,8 @@ pub const Tool = enum {
             .codex => "Codex",
             .cursor => "Cursor",
             .vscode => "VS Code",
+            .gemini => "Gemini CLI",
+            .antigravity => "Antigravity",
             .other => translated("Other AI tool"),
         };
     }
@@ -34,12 +39,14 @@ pub const Tool = enum {
         return switch (t) {
             .claude => "claude",
             .codex => "codex",
+            .gemini => "gemini",
+            .antigravity => "agy",
             else => "",
         };
     }
 };
 
-pub const all = [_]Tool{ .claude, .codex, .cursor, .vscode, .other };
+pub const all = [_]Tool{ .claude, .codex, .cursor, .vscode, .gemini, .antigravity, .other };
 
 pub const Status = enum {
     missing,
@@ -137,7 +144,30 @@ pub const Tools = struct {
                 .in_cursor, .failed => self.status[i],
                 else => .found,
             };
+            if (has) self.giveSkill(t);
         }
+    }
+
+    /// A tool Publr was added to before Connect also gave the build-on-publr skill (or by
+    /// hand): the skill written where the tool reads its person's skills, so every connected
+    /// tool knows how to build with Publr. Nothing when it is there.
+    fn giveSkill(self: *Tools, tool: Tool) void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (core.skill.in_tool(self.io, a, self.home, @tagName(tool))) return;
+        _ = core.skill.add_to_tool(self.io, a, self.home, @tagName(tool)) catch |e| {
+            std.debug.print("desktop: the {s} skill for {t}: {}\n", .{ core.skill.name, tool, e });
+        };
+    }
+
+    /// The tools offered on the welcome: the `publr` command does not offer them again
+    /// (`core.skill.offered_mark`, in the command's folder).
+    pub fn markOffered(self: *Tools) void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const config = core.Config.load(self.io, arena.allocator(), self.env) catch return;
+        core.skill.mark_offered(&config) catch |e| std.debug.print("desktop: tools offered: {}\n", .{e});
     }
 
     pub fn rows(self: *const Tools, out: *[all.len]Row) []const Row {
@@ -259,6 +289,7 @@ pub const Tools = struct {
         const name = switch (tool) {
             .cursor => "Cursor.app",
             .vscode => "Visual Studio Code.app",
+            .antigravity => "Antigravity.app",
             else => return false,
         };
         var buf: [1024]u8 = undefined;
@@ -281,6 +312,8 @@ pub const Tools = struct {
             .codex => ".codex/config.toml",
             .cursor => ".cursor/mcp.json",
             .vscode => "Library/Application Support/Code/User/mcp.json",
+            .gemini => ".gemini/settings.json",
+            .antigravity => ".gemini/config/mcp_config.json",
             .other => return false,
         };
         const path = std.fs.path.join(a, &.{ self.home, file }) catch return false;
@@ -362,7 +395,7 @@ const ShellJob = struct {
         const a = arena.allocator();
         const shell = t.env.get("SHELL") orelse "/bin/zsh";
         const result = try std.process.run(a, t.io, .{
-            .argv = &.{ shell, "-ilc", "command -v claude; command -v codex" },
+            .argv = &.{ shell, "-ilc", "command -v claude; command -v codex; command -v gemini; command -v agy" },
             .environ_map = t.env,
         });
         var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
