@@ -137,6 +137,19 @@ const ProjectTab = struct {
     signed_out: bool = false,
     /// Work on it pressed with no copy here: the copy, once cloned, goes to the agent.
     work_after_clone: bool = false,
+    /// Its tests: asked of the command once the tab shows them, and after every run.
+    tests_asked: bool = false,
+    /// The command answered: what follows is known.
+    tests_known: bool = false,
+    /// It has test files.
+    tests_have: bool = false,
+    /// The Publr it runs has `publr test`.
+    tests_runnable: bool = false,
+    /// The last run in words, and the first test that failed in it; both in `gpa`.
+    tests_said: []const u8 = "",
+    tests_failed: []const u8 = "",
+    /// A run going on, in words; empty for none.
+    tests_busy: []const u8 = "",
 };
 
 const Hover = union(enum) {
@@ -3911,6 +3924,7 @@ fn projectPage(i: usize) project.State {
         .apps = pt.apps,
         .menu_open = pt.menu_open,
         .copied = pt.copied,
+        .tests = if (kind == .local) testsOf(pt) else null,
         .scroll = pt.scroll,
         .hover = switch (hover) {
             .project => |h| h,
@@ -3939,6 +3953,9 @@ fn clickProject(i: usize, target: project.Target) void {
         .advanced => pt.advanced = !pt.advanced,
         .choose_build => choosePublr(pt.folder, false),
         .use_pin => choosePublr(pt.folder, true),
+        .tests_run => startTests(pt, .run),
+        .tests_watch => startTests(pt, .watch),
+        .tests_report => startTests(pt, .report),
         .admin, .apps_admin => {
             if (done) pt.move = null;
             if (target == .apps_admin and pt.signed_out) servers.add(pt.live) else if (pt.server) openServerAdmin(pt.live) else openInBrowserAt(pt.folder, pt.live, "/admin");
@@ -3991,6 +4008,7 @@ fn clickProject(i: usize, target: project.Target) void {
 fn closeTab(i: usize) void {
     const t = tabs.orderedRemove(i);
     gpa.free(t.name);
+    forgetTests(t.project);
     t.project.arena.deinit();
     gpa.destroy(t.project);
     // `active` still counts the removed tab: put it right before showing anything.
@@ -4002,6 +4020,209 @@ fn closeTab(i: usize) void {
         active = if (a > i) a - 1 else a;
     }
     redrawAll();
+}
+
+/// A site's tests as its tab shows them: asked of the command the first time.
+fn testsOf(pt: *ProjectTab) project.Tests {
+    if (!pt.tests_asked and pt.folder.len > 0) {
+        pt.tests_asked = true;
+        startTests(pt, .last);
+    }
+    if (!pt.tests_known) return .{
+        .said = translated("Reading the last run\u{2026}"),
+    };
+    if (!pt.tests_have) return .{
+        .said = translated("No tests yet: files ending in .spec.ts in the site\u{2019}s tests folder show up here."),
+    };
+    if (!pt.tests_runnable) return .{
+        .said = translated("The Publr this project runs can\u{2019}t run tests yet. Update the project first."),
+    };
+    return .{
+        .said = pt.tests_said,
+        // A run going on: what failed last time is not said over it.
+        .failed = if (pt.tests_busy.len > 0) "" else pt.tests_failed,
+        .busy = pt.tests_busy,
+        // The tests run against a copy of the site made for the run: running or not.
+        .ready = true,
+    };
+}
+
+fn forgetTests(pt: *ProjectTab) void {
+    if (pt.tests_said.len > 0) gpa.free(pt.tests_said);
+    if (pt.tests_failed.len > 0) gpa.free(pt.tests_failed);
+    pt.tests_said = "";
+    pt.tests_failed = "";
+}
+
+fn startTests(pt: *ProjectTab, mode: TestsJob.Mode) void {
+    if (pt.tests_busy.len > 0 or pt.folder.len == 0) return;
+    var db: [512]u8 = undefined;
+    const dir = siteDir(&db, pt.folder);
+    if (dir.len == 0) return;
+    const job = gpa.create(TestsJob) catch return;
+    job.* = .{
+        .arena = .init(gpa),
+        .mode = mode,
+    };
+    const a = job.arena.allocator();
+    job.folder = a.dupe(u8, pt.folder) catch return job.end();
+    job.dir = a.dupe(u8, dir) catch return job.end();
+    pt.tests_busy = switch (mode) {
+        .last => "",
+        .run => translated("Running the tests\u{2026}"),
+        .watch => translated("Running the tests in a window to watch\u{2026}"),
+        .report => translated("Running the tests, every step written down\u{2026}"),
+    };
+    platform.spawn(TestsJob.run, .{job}) catch {
+        pt.tests_busy = "";
+        job.end();
+    };
+}
+
+/// One `publr test` in the site's folder, then what its last run found (`--last --json`):
+/// Desktop keeps nothing of its own.
+const TestsJob = struct {
+    arena: std.heap.ArenaAllocator,
+    folder: []const u8 = "",
+    dir: []const u8 = "",
+    mode: Mode,
+    have: bool = false,
+    runnable: bool = false,
+    said: []const u8 = "",
+    failed: []const u8 = "",
+
+    const Mode = enum { last, run, watch, report };
+
+    const Last = struct {
+        at: i64 = 0,
+        tests: []const struct {
+            title: []const u8,
+            status: []const u8,
+        } = &.{},
+    };
+
+    fn end(self: *TestsJob) void {
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+
+    fn run(self: *TestsJob) void {
+        const a = self.arena.allocator();
+        self.have = hasTests(a, self.dir);
+        if (self.have) {
+            const how: []const u8 = switch (self.mode) {
+                .last => "",
+                .run => "--json",
+                .watch => "--headed",
+                .report => "--report",
+            };
+            if (how.len > 0) _ = self.command(&.{ sites.command_path, "test", how });
+            self.read(self.command(&.{ sites.command_path, "test", "--last", "--json" }));
+        }
+        platform.runOnMain(self, finish);
+    }
+
+    /// What the command printed; null when it did not run or failed.
+    fn command(self: *TestsJob, argv: []const []const u8) ?[]const u8 {
+        const result = std.process.run(self.arena.allocator(), io, .{
+            .argv = argv,
+            .cwd = .{
+                .path = self.dir,
+            },
+            .environ_map = env_map,
+            .stdout_limit = .limited(16 << 20),
+            .stderr_limit = .limited(1 << 20),
+        }) catch return null;
+        if (result.term != .exited) return null;
+        // A failed test is an answer too: 1 says so; 2 is wrong use, or no `test` at all.
+        if (result.term.exited > 1) {
+            std.debug.print("desktop: publr test in {s}: {s}\n", .{ self.dir, result.stderr });
+            return null;
+        }
+        return result.stdout;
+    }
+
+    fn read(self: *TestsJob, said: ?[]const u8) void {
+        const a = self.arena.allocator();
+        const text = said orelse return;
+        self.runnable = true;
+        // JSON at the edge: what `publr test --last --json` prints.
+        const last = std.json.parseFromSliceLeaky(?Last, a, text, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            self.runnable = false;
+            return;
+        } orelse {
+            self.said = translated("Not run yet.");
+            return;
+        };
+        var passed: usize = 0;
+        var failed: usize = 0;
+        for (last.tests) |one| {
+            if (std.mem.eql(u8, one.status, "passed")) passed += 1;
+            if (!std.mem.eql(u8, one.status, "failed")) continue;
+            if (failed == 0) self.failed = filled(a, translated("Failed: {title}"), .{
+                .title = one.title,
+            }) catch "";
+            failed += 1;
+        }
+        const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        const minutes: u64 = @intCast(@max(0, @divFloor(now_ms - last.at, 60_000)));
+        const when = if (minutes < 1)
+            translated("just now")
+        else if (minutes < 60)
+            filled(a, translated_count("{count} minute ago", "{count} minutes ago", minutes), .{
+                .count = minutes,
+            }) catch ""
+        else if (minutes < 24 * 60)
+            filled(a, translated_count("{count} hour ago", "{count} hours ago", minutes / 60), .{
+                .count = minutes / 60,
+            }) catch ""
+        else
+            filled(a, translated_count("{count} day ago", "{count} days ago", minutes / (24 * 60)), .{
+                .count = minutes / (24 * 60),
+            }) catch "";
+        self.said = filled(a, translated("{passed} passed, {failed} failed in the last run, {when}"), .{
+            .passed = passed,
+            .failed = failed,
+            .when = when,
+        }) catch "";
+    }
+
+    fn finish(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *TestsJob = @ptrCast(@alignCast(ctx));
+        defer self.end();
+        defer redrawAll();
+        for (tabs.items) |t| {
+            const pt = t.project;
+            if (!std.mem.eql(u8, pt.folder, self.folder)) continue;
+            forgetTests(pt);
+            pt.tests_known = true;
+            pt.tests_busy = "";
+            pt.tests_have = self.have;
+            pt.tests_runnable = self.runnable;
+            pt.tests_said = gpa.dupe(u8, self.said) catch "";
+            pt.tests_failed = gpa.dupe(u8, self.failed) catch "";
+        }
+    }
+};
+
+/// Whether the site has a test file in its `tests` folder, as `publr test` looks for them.
+fn hasTests(a: std.mem.Allocator, dir: []const u8) bool {
+    const path = std.fs.path.join(a, &.{ dir, "tests" }) catch return false;
+    var folder = std.Io.Dir.cwd().openDir(io, path, .{
+        .iterate = true,
+    }) catch return false;
+    defer folder.close(io);
+    var walker = folder.walk(a) catch return false;
+    defer walker.deinit();
+    while (walker.next(io) catch return false) |entry| {
+        if (entry.kind != .file) continue;
+        for ([_][]const u8{ ".test.ts", ".test.js", ".spec.ts", ".spec.js" }) |end| {
+            if (std.mem.endsWith(u8, entry.path, end)) return true;
+        }
+    }
+    return false;
 }
 
 /// Sites on this Mac being started now (by Start all, or as their page opened), by name,

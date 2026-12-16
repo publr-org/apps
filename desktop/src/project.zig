@@ -124,6 +124,23 @@ pub const Target = union(enum) {
     /// Under Advanced: a build of Publr for this project, or its own version again.
     choose_build,
     use_pin,
+    /// The site's tests: run, run in a window to watch, or run with every step written down
+    /// and the walkthrough opened.
+    tests_run,
+    tests_watch,
+    tests_report,
+};
+
+/// A site's tests as the `publr` command says them (`publr test --last --json`).
+pub const Tests = struct {
+    /// The last run in words ("12 passed, 1 failed, 5 minutes ago"), or why none can run.
+    said: []const u8,
+    /// The first test that failed in the last run; empty for none.
+    failed: []const u8 = "",
+    /// A run going on, in words ("Running the tests…"); empty for none.
+    busy: []const u8 = "",
+    /// There are tests and its Publr runs them: the buttons answer.
+    ready: bool = false,
 };
 
 /// What needs the person now, if anything.
@@ -179,6 +196,8 @@ pub const State = struct {
     menu_open: bool,
     /// The folder's path was just copied: its button says so.
     copied: bool = false,
+    /// The site's own tests, on a site on this Mac; null for others.
+    tests: ?Tests = null,
     /// How far the dashboard is scrolled.
     scroll: f32,
     hover: Target,
@@ -394,11 +413,53 @@ fn cardsShown(s: State) usize {
     return if (s.apps_loading) loading_cards else s.apps.len;
 }
 
-fn detailsTop(s: State, u: *ui.Ui) f32 {
+/// Where the tests start: under the apps.
+fn testsTop(s: State, u: *ui.Ui) f32 {
     // No cards: the empty state takes their place.
     if (cardsShown(s) == 0) return appsTop(s) + 56 + empty.height(u, emptyApps(s), contentWidth(s)) + 28;
     const lines = (cardsShown(s) + columns(s) - 1) / columns(s);
     return appsTop(s) + 56 + (cardHeight(s) + card_gap) * @as(f32, @floatFromInt(lines)) + 28;
+}
+
+fn detailsTop(s: State, u: *ui.Ui) f32 {
+    const tests = s.tests orelse return testsTop(s, u);
+    const failed_line: f32 = if (tests.failed.len > 0) 22 else 0;
+    return testsTop(s, u) + 56 + row_height + failed_line + 28;
+}
+
+const TestButton = enum { run, watch, report };
+
+fn testLabel(b: TestButton) []const u8 {
+    return switch (b) {
+        .run => translated("Run"),
+        .watch => translated("Watch"),
+        .report => translated("Open report"),
+    };
+}
+
+fn testTarget(b: TestButton) Target {
+    return switch (b) {
+        .run => .tests_run,
+        .watch => .tests_watch,
+        .report => .tests_report,
+    };
+}
+
+/// The tests' buttons, from the right: Run, Watch, Open report.
+fn testRect(s: State, u: *ui.Ui, b: TestButton) ui.Rect {
+    const y = testsTop(s, u) + 56 + (row_height - button_height) / 2;
+    var right = contentX(s) + contentWidth(s);
+    for ([_]TestButton{ .run, .watch, .report }) |one| {
+        const w = u.measure(testLabel(one), button_text) + 28;
+        if (one == b) return .{
+            .x = right - w,
+            .y = y,
+            .w = w,
+            .h = button_height,
+        };
+        right -= w + 8;
+    }
+    unreachable;
 }
 
 /// What shows in place of the app cards when there are none, or none could be read.
@@ -700,6 +761,13 @@ pub fn hit(s: State, u: *ui.Ui, x: f64, y: f64) Target {
         if (appRenameRect(s, u, k).contains(x, y)) return .{ .rename_app = k };
         if (cardRect(s, k).contains(x, y)) return .{ .app = k };
     }
+    if (s.tests) |tests| {
+        if (tests.ready and tests.busy.len == 0) {
+            for ([_]TestButton{ .run, .watch, .report }) |b| {
+                if (testRect(s, u, b).contains(x, y)) return testTarget(b);
+            }
+        }
+    }
     var list: [5]Detail = undefined;
     const shown = details(s, &list);
     if (s.folder.len > 0 and finderRect(s, u, shown).contains(x, y)) return .finder;
@@ -725,6 +793,7 @@ pub fn draw(u: *ui.Ui, s: State, t: *const Theme) !void {
     try drawHead(u, s, t);
     if (s.move) |m| try drawMove(u, s, t, m) else if (s.callout != .none) try drawCallout(u, s, t);
     try drawApps(u, s, t);
+    if (s.tests) |tests| try drawTests(u, s, t, tests);
     try drawDetails(u, s, t);
     if (s.menu_open) try drawMenu(u, s, t);
     try u.endClip();
@@ -1298,6 +1367,39 @@ fn drawDetails(u: *ui.Ui, s: State, t: *const Theme) !void {
         .@"align" = .right,
     });
     try drawAdvanced(u, s, t);
+}
+
+/// The site's tests: the last run in words, the first that failed, and Run, Watch, Open report;
+/// each the `publr test` command, run in the site's folder.
+fn drawTests(u: *ui.Ui, s: State, t: *const Theme, tests: Tests) !void {
+    const top = testsTop(s, u);
+    try sectionHead(u, s, t, top, translated("Tests"), null);
+    const x = contentX(s);
+    const y = top + 56;
+    // The words keep clear of the buttons.
+    const room = @max(120, testRect(s, u, .report).x - x - 16);
+    try u.text(.{
+        .x = x,
+        .y = y,
+        .w = room,
+        .h = row_height,
+    }, if (tests.busy.len > 0) tests.busy else tests.said, .{
+        .size = 13,
+        .color = if (tests.busy.len > 0) t.text2 else t.text,
+    });
+    if (tests.failed.len > 0) try u.text(.{
+        .x = x,
+        .y = y + row_height - 14,
+        .w = room,
+        .h = 22,
+    }, tests.failed, .{
+        .size = 13,
+        .color = t.danger,
+    });
+    if (!tests.ready or tests.busy.len > 0) return;
+    for ([_]TestButton{ .run, .watch, .report }) |b| {
+        try outlined(u, t, testRect(s, u, b), testLabel(b), same(s.hover, testTarget(b)));
+    }
 }
 
 /// Advanced, folded by default: the version of Publr the project runs, or the build chosen
