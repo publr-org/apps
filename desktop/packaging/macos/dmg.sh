@@ -103,6 +103,22 @@ DEVICE=$(hdiutil attach -readwrite -noverify -noautoopen dist/rw.dmg |
     sed -n 's|^\(/dev/disk[0-9]*\).*Apple_HFS.*|\1|p')
 MOUNT="/Volumes/$NAME"
 trap 'hdiutil detach -quiet -force "$DEVICE" 2>/dev/null || true' EXIT
+# Finder learns of a new disk a moment after it is mounted: wait for it, up to 30 seconds,
+# and say what is mounted if it never sees it.
+SEEN=0
+for _ in $(seq 1 30); do
+    if [ "$(osascript -e "tell application \"Finder\" to exists disk \"$NAME\"")" = true ]; then
+        SEEN=1
+        break
+    fi
+    sleep 1
+done
+if [ "$SEEN" = 0 ]; then
+    echo "Finder does not see the disk \"$NAME\" (device ${DEVICE:-none}). Mounted:" >&2
+    ls /Volumes >&2
+    osascript -e 'tell application "Finder" to get name of every disk' >&2 || true
+    exit 1
+fi
 # Finder writes the window's look into the volume's .DS_Store. The first run asks to let
 # the terminal control Finder.
 osascript <<EOF
