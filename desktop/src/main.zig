@@ -3073,7 +3073,7 @@ var upgrade_copied = false;
 /// Every site measured against Cloud again: when, and whether it runs now.
 var standings_checked_ms: i64 = 0;
 var standings_running = false;
-const standings_every_ms: i64 = 60 * 60 * 1000;
+const standings_every_ms: i64 = 10 * 1000;
 
 fn openUpgrade(name: []const u8) void {
     if (open_sheet == .upgrade and sheet_busy != null) return;
@@ -3349,8 +3349,8 @@ fn reasonWords(a: std.mem.Allocator, st: @import("sites.zig").Standing) []const 
 }
 
 /// Every site measured against Cloud's release again, off the main thread (Cloud asked, a
-/// development build's database checked): at start, after an update, and hourly when Home
-/// shows. `now` asks even when the last answer is recent.
+/// development build's database checked): at start, after an update, and whenever Home shows.
+/// `now` asks even when the last answer is seconds old.
 fn checkStandings(now: bool) void {
     if (standings_running) return;
     if (!now and nowMs() - standings_checked_ms < standings_every_ms) return;
